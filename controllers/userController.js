@@ -371,7 +371,10 @@ const createBot = async (req, res) => {
             const apiKey = decrypt(exchangeData.api_key);
             const apiSecret = decrypt(exchangeData.api_secret);
             const passphrase = exchangeData.passphrase ? decrypt(exchangeData.passphrase) : null;
-            const realExchangeName = exchangeData.exchange_name.replace('_paper', '').toLowerCase();
+
+            // Override for MOCK exchange
+            const isMock = configObj.exchange && configObj.exchange.toUpperCase() === 'MOCK';
+            const realExchangeName = isMock ? 'mock' : exchangeData.exchange_name.replace('_paper', '').toLowerCase();
 
             // Map Backend Logic to GridBot Pydantic Schema
             const isTestnet = mode === 'paper';
@@ -429,13 +432,76 @@ const toggleBot = async (req, res) => {
         if (botRes.rows.length === 0) return res.status(404).json({ message: "Bot not found" });
 
         const bot = botRes.rows[0];
-        const newStatus = bot.status === 'active' ? 'paused' : 'active';
+        // Fix: Check for all active states (active, running, RUNNING)
+        const isActive = ['active', 'running', 'RUNNING'].includes(bot.status);
+        const newStatus = isActive ? 'paused' : 'active';
         let config = typeof bot.config === 'string' ? JSON.parse(bot.config) : bot.config;
 
         await pool.query("UPDATE bots SET status = $1 WHERE bot_id = $2", [newStatus, id]);
 
         if (newStatus === 'paused') {
-            try { await axios.post(`${TRADING_ENGINE_URL}/stop/${id}`, {}); } catch (e) { console.error("Engine Stop Error:", e.message); }
+            try {
+                // === SAVE CURRENT VALUE BEFORE LIQUIDATING ===
+                // Fetch current holdings from trading engine BEFORE stopping
+                let currentValue = 0;
+                try {
+                    const statsRes = await axios.get(`${TRADING_ENGINE_URL}/bot/${id}/stats`);
+                    if (statsRes.data && statsRes.data.holdings) {
+                        const holdings = statsRes.data.holdings;
+
+                        // Get current market price for accurate valuation
+                        let currentPrice = 0;
+                        const exRes = await pool.query('SELECT * FROM user_exchanges WHERE exchange_id = $1', [bot.exchange_connection_id]);
+                        if (exRes.rows.length > 0) {
+                            const exData = exRes.rows[0];
+                            const exchangeId = exData.exchange_name.replace('_paper', '').toLowerCase();
+                            const apiKey = decrypt(exData.api_key);
+                            const apiSecret = decrypt(exData.api_secret);
+                            const password = exData.passphrase ? decrypt(exData.passphrase) : undefined;
+
+                            if (ccxt[exchangeId]) {
+                                const exchange = getAuthenticatedExchange({
+                                    exchangeId,
+                                    userId: req.user.id,
+                                    apiKey,
+                                    apiSecret,
+                                    password,
+                                    sandbox: config.mode === 'paper' || exData.exchange_name.includes('_paper')
+                                });
+
+                                try {
+                                    const ticker = await exchange.fetchTicker(config.pair);
+                                    currentPrice = ticker.last || 0;
+                                } catch (e) {
+                                    console.error("Failed to fetch ticker for current value:", e.message);
+                                }
+                            }
+                        }
+
+                        // Calculate current value: (base * price) + quote + reserve
+                        const baseValue = (holdings.base || 0) * currentPrice;
+                        const quoteValue = holdings.quote || 0;
+                        const reserveValue = holdings.reserve || 0;
+                        currentValue = baseValue + quoteValue + reserveValue;
+
+                        console.log(`[toggleBot] Bot ${id} Current Value: $${currentValue.toFixed(2)} (Base: ${holdings.base} @ $${currentPrice}, Quote: ${quoteValue}, Reserve: ${reserveValue})`);
+                    }
+                } catch (e) {
+                    console.error("Failed to fetch holdings for current value:", e.message);
+                }
+
+                // Save current value to bot config in database
+                if (currentValue > 0) {
+                    config.current_value = currentValue;
+                    await pool.query("UPDATE bots SET config = $1 WHERE bot_id = $2", [JSON.stringify(config), id]);
+                    console.log(`[toggleBot] Bot ${id} Current Value saved: $${currentValue.toFixed(2)}`);
+                }
+
+                // Now stop the bot with liquidation
+                await axios.post(`${TRADING_ENGINE_URL}/stop/${id}?liquidate=true`, {});
+            } catch (e) {
+                console.error("Engine Stop Error:", e.message);
+            }
         } else {
             // Resume
             const exRes = await pool.query('SELECT * FROM user_exchanges WHERE exchange_id = $1', [bot.exchange_connection_id]);
@@ -444,11 +510,19 @@ const toggleBot = async (req, res) => {
                 const apiKey = decrypt(exData.api_key);
                 const apiSecret = decrypt(exData.api_secret);
                 const passphrase = exData.passphrase ? decrypt(exData.passphrase) : null;
-                const realExName = exData.exchange_name.replace('_paper', '').toLowerCase();
+
+                // Override for MOCK exchange
+                const isMock = config.exchange && config.exchange.toUpperCase() === 'MOCK';
+                const realExName = isMock ? 'mock' : exData.exchange_name.replace('_paper', '').toLowerCase();
 
                 try {
                     const isTestnet = config.mode === 'paper' || exData.exchange_name.includes('_paper');
                     const strategy = config.strategy || {};
+
+                    // Use saved current_value (from last stop) instead of original investment
+                    // This prevents pulling extra funds from wallet on restart
+                    const effectiveInvestment = parseFloat(config.current_value || strategy.investment || 0);
+                    console.log(`[toggleBot] Bot ${id} Restart - Using Investment: $${effectiveInvestment.toFixed(2)} (current_value: ${config.current_value}, original: ${strategy.investment})`);
 
                     await axios.post(`${TRADING_ENGINE_URL}/start`, {
                         bot_id: parseInt(id),
@@ -459,7 +533,7 @@ const toggleBot = async (req, res) => {
                         api_secret: apiSecret,
                         passphrase: passphrase,
                         mode: isTestnet ? 'paper' : 'live',
-                        investment: parseFloat(strategy.investment || 0),
+                        investment: effectiveInvestment,
                         strategy: {
                             upper_price: parseFloat(strategy.upper_limit || strategy.upper_price || 0),
                             lower_price: parseFloat(strategy.lower_limit || strategy.lower_price || 0),
@@ -525,8 +599,11 @@ const updateBot = async (req, res) => {
         const effectiveStatus = status || currentBot.status;
 
         if (effectiveStatus === 'active' || effectiveStatus === 'running') {
-            // Stop old instance
-            try { await axios.post(`${TRADING_ENGINE_URL}/stop/${id}`, {}); } catch (e) {
+            // Stop old instance - liquidate if adding investment to clear existing positions
+            const liquidateOnStop = added_investment && !isNaN(added_investment) && parseFloat(added_investment) > 0;
+            try {
+                await axios.post(`${TRADING_ENGINE_URL}/stop/${id}?liquidate=${liquidateOnStop}`, {});
+            } catch (e) {
                 console.log("Stop failed (maybe not running): " + e.message);
             }
 
@@ -537,7 +614,11 @@ const updateBot = async (req, res) => {
                 const apiKey = decrypt(exData.api_key);
                 const apiSecret = decrypt(exData.api_secret);
                 const passphrase = exData.passphrase ? decrypt(exData.passphrase) : null;
-                const realExName = exData.exchange_name.replace('_paper', '').toLowerCase();
+
+                // Override for MOCK exchange
+                const isMock = newConfig.exchange && newConfig.exchange.toUpperCase() === 'MOCK';
+                const realExName = isMock ? 'mock' : exData.exchange_name.replace('_paper', '').toLowerCase();
+
                 const isTestnet = newConfig.mode === 'paper';
                 const strategy = newConfig.strategy || {};
 
@@ -873,7 +954,7 @@ const getDashboard = async (req, res) => {
         const finalChartData = chartData.slice(-31);
 
         // 4. Calculate Portfolio Stats (Assets Value & 30d PnL)
-        // This comes from portfolio_snapshots (Equity)
+        // This comes from portfolio_snapshots (Equity) for history, and Live CCXT for current
         const tableName = mode === 'live' ? 'portfolio_snapshots_live' : 'portfolio_snapshots_paper';
         const portfolioHistoryQuery = await pool.query(
             `SELECT total_value, recorded_at FROM ${tableName} WHERE user_id = $1 ORDER BY recorded_at ASC`,
@@ -881,9 +962,90 @@ const getDashboard = async (req, res) => {
         );
         const portfolioHistory = portfolioHistoryQuery.rows;
 
-        const currentEquity = portfolioHistory.length > 0
+        // Default to Snapshot or Investment
+        let currentEquity = portfolioHistory.length > 0
             ? parseFloat(portfolioHistory[portfolioHistory.length - 1].total_value)
             : activeInvestment; // Fallback to investment
+
+        // FETCH LIVE BALANCES (Available vs Locked)
+        let balances = { available: 0, locked: 0 };
+
+        try {
+            // Get Keys
+            let keyQuery = 'SELECT * FROM user_exchanges WHERE user_id = $1 ';
+            keyQuery += mode === 'paper' ? "AND exchange_name LIKE '%_paper' " : "AND exchange_name NOT LIKE '%_paper' ";
+            keyQuery += 'ORDER BY created_at DESC LIMIT 1';
+
+            const keysRes = await pool.query(keyQuery, [req.user.id]);
+
+            if (keysRes.rows.length > 0) {
+                const exData = keysRes.rows[0];
+                const exchangeId = exData.exchange_name.replace('_paper', '').toLowerCase();
+                const apiKey = decrypt(exData.api_key);
+                const apiSecret = decrypt(exData.api_secret);
+                const password = exData.passphrase ? decrypt(exData.passphrase) : undefined;
+
+                if (ccxt[exchangeId]) {
+                    const exchange = getAuthenticatedExchange({
+                        exchangeId,
+                        userId: req.user.id,
+                        apiKey,
+                        apiSecret,
+                        password,
+                        sandbox: mode === 'paper'
+                    });
+
+                    const balanceData = await exchange.fetchBalance();
+                    const totalBal = balanceData.total || {};
+                    const freeBal = balanceData.free || {};
+
+                    // Fetch Tickers for conversion
+                    const assets = Object.keys(totalBal).filter(k => totalBal[k] > 0);
+                    const symbolsToFetch = assets
+                        .filter(a => !['USDT', 'USDC', 'BUSD', 'DAI'].includes(a.toUpperCase()))
+                        .map(a => `${a}/USDT`);
+
+                    let tickers = {};
+                    if (symbolsToFetch.length > 0) {
+                        try { tickers = await exchange.fetchTickers(symbolsToFetch); } catch (e) { }
+                    }
+
+                    // Calculate Totals
+                    let liveTotal = 0;
+                    let liveAvailable = 0;
+                    let liveLocked = 0;
+
+                    for (const asset of assets) {
+                        const amount = totalBal[asset];
+                        const free = freeBal[asset] || 0;
+                        const locked = amount - free;
+
+                        let price = 0;
+                        if (['USDT', 'USDC', 'DAI', 'BUSD'].includes(asset.toUpperCase())) {
+                            price = 1.0;
+                        } else {
+                            const pair = `${asset}/USDT`;
+                            if (tickers[pair]) price = tickers[pair].last;
+                        }
+
+                        if (price > 0) {
+                            liveTotal += amount * price;
+                            liveAvailable += free * price;
+                            liveLocked += locked * price;
+                        }
+                    }
+
+                    // Update values
+                    if (liveTotal > 0) {
+                        currentEquity = liveTotal;
+                        balances.available = liveAvailable;
+                        balances.locked = liveLocked;
+                    }
+                }
+            }
+        } catch (e) {
+            console.error(`Dashboard Live Balance Error (${mode}):`, e.message);
+        }
 
         // PnL (30d)
         let profit30d = 0;
@@ -927,7 +1089,8 @@ const getDashboard = async (req, res) => {
                 },
             ],
             bots: filteredBots,
-            chartData: finalChartData
+            chartData: finalChartData,
+            balances: balances
         });
 
     } catch (err) {
@@ -962,30 +1125,80 @@ const getPortfolio = async (req, res) => {
         const exchangeData = keysQuery.rows[0];
         const exchangeId = exchangeData.exchange_name.replace('_paper', '').toLowerCase();
 
-        let apiKey, apiSecret, password;
-        try {
-            apiKey = decrypt(exchangeData.api_key);
-            apiSecret = decrypt(exchangeData.api_secret);
-            password = exchangeData.passphrase ? decrypt(exchangeData.passphrase) : undefined;
-        } catch (e) {
-            return res.status(500).json({ message: "Key Decryption Error" });
-        }
+        let exchange;
 
-        if (!ccxt[exchangeId]) return res.status(400).json({ message: 'Exchange not supported' });
+        // [MOCK ADAPTER]
+        if (exchangeId === 'mock') {
+            exchange = {
+                has: { sandbox: true },
+                fetchBalance: async () => {
+                    try {
+                        const port = process.env.PORT || 5000;
+                        const res = await axios.get(`http://localhost:${port}/mock/balance`);
+                        const mockBals = res.data;
+                        const result = { total: {}, free: {}, used: {}, info: mockBals };
 
-        // Use cached exchange instance
-        const exchange = getAuthenticatedExchange({
-            exchangeId,
-            userId: req.user.id,
-            apiKey,
-            apiSecret,
-            password,
-            sandbox: mode === 'paper'
-        });
+                        // Parse Mock Format: { USDT: { free: 100, locked: 0, total: 100 }, ... }
+                        Object.keys(mockBals).forEach(sym => {
+                            if (mockBals[sym]) {
+                                result.total[sym] = parseFloat(mockBals[sym].total || 0);
+                                result.free[sym] = parseFloat(mockBals[sym].free || 0);
+                                result.used[sym] = parseFloat(mockBals[sym].locked || 0);
+                                result[sym] = {
+                                    free: result.free[sym],
+                                    used: result.used[sym],
+                                    total: result.total[sym]
+                                };
+                            }
+                        });
+                        return result;
+                    } catch (e) {
+                        throw new Error("Mock Server Offline");
+                    }
+                },
+                fetchTickers: async (symbols) => {
+                    try {
+                        const port = process.env.PORT || 5000;
+                        const res = await axios.get(`http://localhost:${port}/mock/price`);
+                        const price = parseFloat(res.data.price);
+                        const tickers = {};
+                        if (Array.isArray(symbols)) {
+                            symbols.forEach(s => {
+                                tickers[s] = { last: price, percentage: 0 };
+                            });
+                        }
+                        return tickers;
+                    } catch (e) { return {}; }
+                },
+                fetchOHLCV: async () => [] // Return empty for now
+            };
+        } else {
+            // REAL CCXT LOGIC
+            let apiKey, apiSecret, password;
+            try {
+                apiKey = decrypt(exchangeData.api_key);
+                apiSecret = decrypt(exchangeData.api_secret);
+                password = exchangeData.passphrase ? decrypt(exchangeData.passphrase) : undefined;
+            } catch (e) {
+                return res.status(500).json({ message: "Key Decryption Error" });
+            }
 
-        // Check if exchange supports sandbox (for error message)
-        if (mode === 'paper' && !exchange.has['sandbox'] && exchangeId !== 'okx') {
-            return res.json({ totalValue: 0, assets: [], error: "This exchange does not support Testnet via API." });
+            if (!ccxt[exchangeId]) return res.status(400).json({ message: 'Exchange not supported' });
+
+            // Use cached exchange instance
+            exchange = getAuthenticatedExchange({
+                exchangeId,
+                userId: req.user.id,
+                apiKey,
+                apiSecret,
+                password,
+                sandbox: mode === 'paper'
+            });
+
+            // Check if exchange supports sandbox (for error message)
+            if (mode === 'paper' && !exchange.has['sandbox'] && exchangeId !== 'okx') {
+                return res.json({ totalValue: 0, assets: [], error: "This exchange does not support Testnet via API." });
+            }
         }
 
         // 2. Fetch Real Balance
@@ -1294,6 +1507,29 @@ const getDailyStats = async (req, res) => {
 const getMarketData = async (req, res) => {
     const { exchange: exchangeId, symbol } = req.query;
     if (!exchangeId || !symbol) return res.status(400).json({ message: 'Missing parameters' });
+
+    // MOCK SUPPORT
+    if (exchangeId.toLowerCase() === 'mock') {
+        try {
+            // Fetch from local mock server
+            const response = await axios.get(`http://localhost:${process.env.PORT || 5000}/mock/price`);
+            const price = parseFloat(response.data.price || 100);
+
+            // Construct dummy orderbook
+            return res.json({
+                symbol,
+                price: price, // Some UIs might use this direct property
+                bids: [[price * 0.999, 1.5], [price * 0.998, 2.0], [price * 0.99, 5.0]],
+                asks: [[price * 1.001, 1.5], [price * 1.002, 2.0], [price * 1.01, 5.0]],
+                timestamp: Date.now()
+            });
+        } catch (err) {
+            console.error("Mock Market Data Error:", err.message);
+            // Fallback if mock server unreachable
+            return res.json({ symbol, bids: [[100, 1]], asks: [[100, 1]], price: 100, timestamp: Date.now() });
+        }
+    }
+
     try {
         // Use cached public exchange instance
         const exchange = getPublicExchange(exchangeId);
@@ -1444,6 +1680,74 @@ const getMarketCandles = async (req, res) => {
     try {
         let { symbol, exchange, timeframe, limit, interval, from: fromParam } = req.query;
         // console.log("Fetching candles via Proxy:", req.query);
+
+        // MOCK SUPPORT
+        // Intercept if exchange is 'mock' OR if symbol is 'MOCK/USDT' (safety net for frontend glitches)
+        if ((exchange && exchange.toLowerCase().includes('mock')) || (symbol && symbol.includes('MOCK'))) {
+            try {
+                // Fetch simulated price from Mock Server
+                const response = await axios.get(`http://localhost:${process.env.PORT || 5000}/mock/price`);
+                const currentPrice = parseFloat(response.data.price || 50000);
+
+                // Generate synthetic candles
+                // We generate 'limit' number of candles ending at 'now'
+                // To ensure the chart connects to the current price, we "backcast" the random walk.
+                const candles = [];
+                const limitNum = parseInt(limit || 100);
+                const intervalMs = (interval === '1h' || interval === '60') ? 3600000 :
+                    (interval === '1d' || interval === '1D') ? 86400000 : 60000;
+
+                // 1. Generate random changes
+                const changes = [];
+                for (let i = 0; i < limitNum; i++) {
+                    // 0.2% volatility per step
+                    changes.push((Math.random() - 0.5) * (currentPrice * 0.002));
+                }
+
+                // 2. Calculate the cumulative drift
+                const totalDrift = changes.reduce((acc, val) => acc + val, 0);
+
+                // 3. Determine Start Price so that (Start + Drift) = CurrentPrice
+                // So Start = Current - Drift
+                let price = currentPrice - totalDrift;
+
+                let time = Date.now() - (limitNum * intervalMs);
+
+                // If 'from' param is provided, align time to that (optional, usually for pagination)
+                if (fromParam) time = parseInt(fromParam) * 1000;
+
+                for (let i = 0; i < limitNum; i++) {
+                    const change = changes[i];
+                    const open = price;
+                    const close = price + change;
+
+                    // High/Low based on open/close
+                    const volatility = currentPrice * 0.001;
+                    const high = Math.max(open, close) + Math.random() * volatility;
+                    const low = Math.min(open, close) - Math.random() * volatility;
+
+                    candles.push({
+                        time: time / 1000,
+                        open, high, low, close,
+                        volume: Math.random() * 100 + 10 // Fake volume
+                    });
+
+                    price = close;
+                    time += intervalMs;
+                }
+
+                // Force the VERY last candle to match current price exactly (floating point corrections)
+                if (candles.length > 0) {
+                    candles[candles.length - 1].close = currentPrice;
+                }
+
+                return res.json(candles);
+
+            } catch (err) {
+                console.error("Mock Candle Error:", err.message);
+                return res.json([]);
+            }
+        }
 
         // Map 'interval' to 'timeframe' if timeframe is missing (Frontend sends 'interval')
         if (!timeframe && interval) {

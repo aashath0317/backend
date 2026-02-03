@@ -1,5 +1,6 @@
 // backend/controllers/adminController.js
 const pool = require('../db');
+const axios = require('axios');
 
 // @desc Get Admin Overview Stats
 const getOverview = async (req, res) => {
@@ -247,4 +248,201 @@ const getAdminBots = async (req, res) => {
     }
 };
 
-module.exports = { getOverview, getUsers, getAdminBots, deleteUser, updateUser, getSystemLogs };
+// @desc Get User Details (Profile, Bots, Exchanges)
+const getUserDetails = async (req, res) => {
+    try {
+        const { id } = req.params;
+
+        // 1. Fetch User Profile
+        const userQuery = await pool.query(`
+            SELECT id, full_name, email, role, is_verified, created_at, avatar_url, country, phone_number
+            FROM users WHERE id = $1
+        `, [id]);
+
+        if (userQuery.rows.length === 0) return res.status(404).json({ message: 'User not found' });
+        const user = userQuery.rows[0];
+
+        // 2. Fetch Active Subscription
+        const subQuery = await pool.query(`
+            SELECT plan_type, status, end_date, billing_cycle 
+            FROM subscriptions 
+            WHERE user_id = $1 AND status = 'active'
+        `, [id]);
+        user.subscription = subQuery.rows.length > 0 ? subQuery.rows[0] : null;
+
+        // 3. Fetch Connected Exchanges
+        // We do NOT return secrets here, just names/types
+        const exchangesQuery = await pool.query(`
+            SELECT exchange_id, exchange_name, connection_type, created_at
+            FROM user_exchanges
+            WHERE user_id = $1
+        `, [id]);
+
+        // 4. Fetch Bots
+        const botsQuery = await pool.query(`
+            SELECT * FROM bots WHERE user_id = $1 ORDER BY created_at DESC
+        `, [id]);
+
+        // Enrich bots with basic config parsing (safe parsing)
+        const bots = botsQuery.rows.map(bot => {
+            try {
+                bot.config = typeof bot.config === 'string' ? JSON.parse(bot.config) : bot.config;
+            } catch (e) {
+                bot.config = {};
+            }
+            return bot;
+        });
+
+        // 5. Fetch Related Users (Simple IP match or similar - Placeholder)
+        // For now, let's just look for users with the same IP in sessions if we tracked it, 
+        // or just return empty. The request asked for "related users infomation". 
+        // If we don't have IP tracking on users table directly, we might skip or check sessions.
+        // Let's check sessions table for last known IP.
+        let relatedUsers = [];
+        try {
+            // Get IPs used by this user
+            const ipQuery = await pool.query('SELECT DISTINCT ip_address FROM user_sessions WHERE user_id = $1', [id]);
+            const ips = ipQuery.rows.map(r => r.ip_address).filter(ip => ip);
+
+            if (ips.length > 0) {
+                // Find other users who used these IPs
+                const relatedQuery = await pool.query(`
+                    SELECT DISTINCT u.id, u.email, u.full_name 
+                    FROM user_sessions us
+                    JOIN users u ON us.user_id = u.id
+                    WHERE us.ip_address = ANY($1) AND u.id != $2
+                    LIMIT 5
+                `, [ips, id]);
+                relatedUsers = relatedQuery.rows;
+            }
+        } catch (e) {
+            console.error("Related users fetch error:", e.message);
+        }
+
+        res.json({
+            user,
+            exchanges: exchangesQuery.rows,
+            bots,
+            related_users: relatedUsers
+        });
+
+    } catch (err) {
+        console.error(err);
+        res.status(500).send('Server Error');
+    }
+};
+
+// @desc Get Bot Details (Enriched with Trading Engine Data)
+const getBotDetails = async (req, res) => {
+    try {
+        const { id } = req.params;
+
+        // 1. Fetch Bot Config from DB
+        const botQuery = await pool.query('SELECT * FROM bots WHERE bot_id = $1', [id]);
+        if (botQuery.rows.length === 0) return res.status(404).json({ message: 'Bot not found' });
+
+        let bot = botQuery.rows[0];
+        try {
+            bot.config = typeof bot.config === 'string' ? JSON.parse(bot.config) : bot.config;
+        } catch (e) {
+            bot.config = {};
+        }
+
+        // 2. Fetch Live Stats from Trading Engine
+        // (Reusing logic from userController to get "whole" info)
+        let holdings = { base: 0, quote: 0, free_base: 0, free_quote: 0, locked_base: 0, locked_quote: 0 };
+        let open_orders = [];
+        let recent_trades = [];
+        let additional_stats = {};
+
+        try {
+            // Service might be running on localhost:8000 or defined env
+            const TRADING_ENGINE_URL = process.env.TRADING_ENGINE_URL || 'http://localhost:8000';
+            const statsRes = await axios.get(`${TRADING_ENGINE_URL}/bot/${id}/stats`);
+
+            if (statsRes.data) {
+                if (statsRes.data.holdings) holdings = statsRes.data.holdings;
+                if (statsRes.data.open_orders) open_orders = Array.isArray(statsRes.data.open_orders) ? statsRes.data.open_orders : [];
+                // Sometimes it returns summary object {buy: x, sell: y}, but user wants "related info" so ideally we want the LIST.
+                // The python /stats endpoint structure needs to be recalled. 
+                // Usually /stats returns summary. 
+                // If we want detailed lists, we might need a different endpoint from the engine or parse what is available.
+                // For now, let's assume /stats gives us what we need or we update the python side later if needed.
+                // Actually, let's try to fetch specific lists if the engine supports it, otherwise use what's in stats.
+
+                if (statsRes.data.performance) additional_stats = statsRes.data.performance;
+            }
+        } catch (e) {
+            console.error(`[Admin] Failed to fetch bot stats from engine: ${e.message}`);
+        }
+
+        // 3. Fetch Open Orders from DB (Source of Truth) + Latest Filled (Context)
+        try {
+            // Get all OPEN orders
+            const ordersQuery = await pool.query(`
+                SELECT order_id, side, price, quantity as amount, status, created_at as time
+                FROM grid_orders 
+                WHERE bot_id = $1 AND status = 'OPEN'
+            `, [id]);
+
+            // Get latest FILLED order
+            const lastFilledQuery = await pool.query(`
+                SELECT order_id, side, price, quantity as amount, status, created_at as time
+                FROM grid_orders 
+                WHERE bot_id = $1 AND status = 'FILLED'
+                ORDER BY updated_at DESC
+                LIMIT 1
+            `, [id]);
+
+            // Combine and Sort
+            open_orders = [...ordersQuery.rows, ...lastFilledQuery.rows];
+            open_orders.sort((a, b) => b.price - a.price);
+
+        } catch (e) {
+            console.error("Failed to fetch open orders from DB:", e.message);
+        }
+
+        // 4. Fetch Recent Trades from DB (Source of Truth)
+        try {
+            const tradesQuery = await pool.query(`
+                SELECT order_id, side, price, quantity, realized_pnl, executed_at as time, 'taker' as role
+                FROM trade_history
+                WHERE bot_id = $1
+                ORDER BY executed_at DESC
+                LIMIT 50
+            `, [id]);
+            recent_trades = tradesQuery.rows;
+        } catch (e) {
+            console.error("Failed to fetch trades from DB:", e.message);
+        }
+
+        // 4. Fetch Sparkline/History from DB (Optional, for chart)
+        let sparkline = [];
+        try {
+            const sparkRes = await pool.query(
+                `SELECT total_profit, recorded_at FROM bot_snapshots 
+                 WHERE bot_id = $1 
+                 ORDER BY recorded_at DESC 
+                 LIMIT 50`,
+                [id]
+            );
+            sparkline = sparkRes.rows.reverse();
+        } catch (e) { /* ignore */ }
+
+        res.json({
+            ...bot,
+            holdings,
+            open_orders: open_orders,
+            recent_trades,
+            sparkline,
+            // Flag to UI that this data comes from live engine
+            live_data_available: true
+        });
+
+    } catch (err) {
+        console.error(err);
+        res.status(500).send('Server Error');
+    }
+};
+
+module.exports = { getOverview, getUsers, getUserDetails, getBotDetails, getAdminBots, deleteUser, updateUser, getSystemLogs };

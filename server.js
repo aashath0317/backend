@@ -3,6 +3,7 @@ const cors = require('cors');
 const dotenv = require('dotenv');
 const cron = require('node-cron');
 const pool = require('./db');
+const { testConnection } = require('./db');
 const ccxt = require('ccxt');
 const { decrypt } = require('./utils/encryption');
 const { getAuthenticatedExchange, clearAllCaches } = require('./utils/exchangeCache');
@@ -44,6 +45,8 @@ const userRoutes = require('./routes/userRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const blogRoutes = require('./routes/blogRoutes');
 const partnerRoutes = require('./routes/partnerRoutes');
+// [NEW] Mock Exchange Route
+const mockExchangeRoutes = require('./routes/mockExchangeRoutes');
 const sendEmail = require('./utils/sendEmail');
 const {
     getWelcomeEmailHtml,
@@ -67,6 +70,9 @@ app.use('/api/user', userRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/blogs', blogRoutes);
 app.use('/api/partner', partnerRoutes);
+
+// [NEW] Mount Mock Exchange (Simulated Binance API)
+app.use('/mock', mockExchangeRoutes);
 
 // --- TEST EMAIL ROUTES (DEV ONLY) ---
 app.post('/api/test-email', async (req, res) => {
@@ -224,12 +230,59 @@ cron.schedule('0 * * * *', async () => {
 
 // Cleanup Task Removed (Data retained for historical analysis)
 
-// --- START SERVER ---
+// --- START SERVER WITH HEALTH CHECK ---
 const PORT = process.env.PORT || 5000;
+const { WebSocketServer } = require('ws'); // [NEW]
 
-const server = app.listen(PORT, () => {
-    console.log(`🚀 Server running on port ${PORT}`);
-    console.log(`⏰ Cron jobs scheduled.`);
+let server;
+
+const startServer = async () => {
+    // Verify database connection before starting
+    console.log('🔍 Verifying database connection...');
+    const dbReady = await testConnection(5, 2000);
+
+    if (!dbReady) {
+        console.error('❌ CRITICAL: Could not connect to database after 5 retries.');
+        console.error('   Server will NOT start. Please check PostgreSQL is running.');
+        process.exit(1);
+    }
+
+    console.log('✅ Database connection verified.');
+
+    server = app.listen(PORT, () => {
+        console.log(`🚀 Server running on port ${PORT}`);
+        console.log(`⏰ Cron jobs scheduled.`);
+    });
+
+    // [NEW] WebSocket Server for Mock Exchange
+    const wss = new WebSocketServer({ server, path: '/ws/mock' });
+
+    wss.on('connection', (ws) => {
+        console.log('[MockWS] Client connected');
+
+        // Initial Message
+        ws.send(JSON.stringify({ type: 'welcome', message: 'Connected to Mock Exchange Stream' }));
+
+        ws.on('close', () => console.log('[MockWS] Client disconnected'));
+    });
+
+    // Inject Broadcast Function into Router
+    mockExchangeRoutes.setBroadcastFn((data) => {
+        wss.clients.forEach(client => {
+            if (client.readyState === 1) { // OPEN
+                client.send(JSON.stringify(data));
+            }
+        });
+    });
+
+    // Setup graceful shutdown handlers after server is created
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+};
+
+startServer().catch(err => {
+    console.error('❌ Failed to start server:', err.message);
+    process.exit(1);
 });
 
 // --- GRACEFUL SHUTDOWN ---
@@ -259,6 +312,3 @@ const gracefulShutdown = (signal) => {
         process.exit(1);
     }, 10000);
 };
-
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));

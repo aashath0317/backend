@@ -1,12 +1,14 @@
 // backend/routes/adminRoutes.js
 const router = require('express').Router();
-const { getOverview, getUsers, getAdminBots, deleteUser, updateUser, getSystemLogs } = require('../controllers/adminController');
+const { getOverview, getUsers, getAdminBots, getBotDetails, deleteUser, updateUser, getSystemLogs, getUserDetails } = require('../controllers/adminController');
 const { protect } = require('../middleware/authMiddleware');
 const { admin } = require('../middleware/adminMiddleware');
 
 router.get('/overview', protect, admin, getOverview);
 router.get('/users', protect, admin, getUsers);
 router.get('/bots', protect, admin, getAdminBots);
+router.get('/bots/:id', protect, admin, getBotDetails);
+router.get('/users/:id', protect, admin, getUserDetails);
 router.delete('/users/:id', protect, admin, deleteUser);
 router.put('/users/:id', protect, admin, updateUser);
 router.get('/logs', protect, admin, getSystemLogs);
