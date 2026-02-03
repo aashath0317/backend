@@ -385,17 +385,29 @@ const getBotDetails = async (req, res) => {
                 WHERE bot_id = $1 AND status = 'OPEN'
             `, [id]);
 
-            // Get latest FILLED order
+            // Get latest FILLED orders (deduplicated by price, limit 3 for context)
             const lastFilledQuery = await pool.query(`
-                SELECT order_id, side, price, quantity as amount, status, created_at as time
+                SELECT DISTINCT ON (price) order_id, side, price, quantity as amount, status, created_at as time
                 FROM grid_orders 
                 WHERE bot_id = $1 AND status = 'FILLED'
-                ORDER BY updated_at DESC
-                LIMIT 1
+                ORDER BY price, updated_at DESC
+                LIMIT 3
             `, [id]);
 
             // Combine and Sort
-            open_orders = [...ordersQuery.rows, ...lastFilledQuery.rows];
+            let combined = [...ordersQuery.rows, ...lastFilledQuery.rows];
+            combined.sort((a, b) => b.price - a.price);
+
+            // DEDUPLICATE BY PRICE: Keep only the most relevant status for each price (priority to OPEN)
+            // This prevents showing a price level as both OPEN and FILLED for 60s
+            const uniqueMap = new Map();
+            for (const o of combined) {
+                const pKey = parseFloat(o.price).toFixed(6);
+                if (!uniqueMap.has(pKey) || o.status === 'OPEN') {
+                    uniqueMap.set(pKey, o);
+                }
+            }
+            open_orders = Array.from(uniqueMap.values());
             open_orders.sort((a, b) => b.price - a.price);
 
         } catch (e) {

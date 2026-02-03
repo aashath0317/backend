@@ -3,13 +3,14 @@ const router = express.Router();
 const { WebSocketServer } = require('ws');
 
 // In-Memory Storage for Simulation
+// In-Memory Storage for Simulation
 let exchangeState = {
-    price: 50000.00,
+    price: 100.00,
     balances: {
-        'USDT': { free: 10000000.0, locked: 0.0, total: 10000000.0 },
+        'USDT': { free: 100000.0, locked: 0.0, total: 100000.0 },
         'BTC': { free: 100.0, locked: 0.0, total: 100.0 },
         'ETH': { free: 1000.0, locked: 0.0, total: 1000.0 },
-        'MOCK': { free: 1000000.0, locked: 0.0, total: 1000000.0 }
+        'MOCK': { free: 10000.0, locked: 0.0, total: 10000.0 }
     },
     orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
     orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
@@ -98,11 +99,12 @@ router.post('/control/price', (req, res) => {
 // Reset State
 router.post('/control/reset', (req, res) => {
     exchangeState = {
-        price: 50000.00,
+        price: 100.00,
         balances: {
             'USDT': { free: 100000.0, locked: 0.0, total: 100000.0 },
-            'BTC': { free: 1.0, locked: 0.0, total: 1.0 },
-            'ETH': { free: 10.0, locked: 0.0, total: 10.0 }
+            'BTC': { free: 100.0, locked: 0.0, total: 100.0 },
+            'ETH': { free: 1000.0, locked: 0.0, total: 1000.0 },
+            'MOCK': { free: 10000.0, locked: 0.0, total: 10000.0 }
         },
         orders: [],
         openOrders: []
@@ -194,11 +196,11 @@ router.get('/orders', (req, res) => {
 
 router.get('/order/:id', (req, res) => {
     const { id } = req.params;
-    // Check open orders first
-    let order = exchangeState.openOrders.find(o => o.id === id);
+    // Check open orders first - compare both id and orderId (different endpoints use different fields)
+    let order = exchangeState.openOrders.find(o => o.id === id || o.orderId == id || o.orderId === id);
     if (!order) {
         // Check history
-        order = exchangeState.orders.find(o => o.id === id);
+        order = exchangeState.orders.find(o => o.id === id || o.orderId == id || o.orderId === id);
     }
 
     if (order) {
@@ -367,6 +369,10 @@ router.delete('/api/v3/order', (req, res) => {
 function fillOrder(order) {
     order.status = 'FILLED';
     order.executedQty = order.origQty;
+    // FIX: Update 'filled' and 'remaining' for compatibility with CCXT/Python Service
+    order.filled = order.origQty;
+    order.remaining = "0.00000000";
+
     const fillPrice = exchangeState.price; // execute at current mp
     order.cummulativeQuoteQty = (parseFloat(order.origQty) * fillPrice).toString();
 
@@ -381,44 +387,57 @@ function fillOrder(order) {
 
     const feeRate = 0.001; // 0.1% Fee
     let fee = 0;
-    let feeAsset = 'BNB'; // Default fallback
+
+    // Parse Assets from Symbol (e.g. "BTC/USDT" -> Base: BTC, Quote: USDT)
+    let baseAsset = 'MOCK';
+    let quoteAsset = 'USDT';
+
+    // Safety check for symbol
+    if (order.symbol) {
+        if (order.symbol.includes('/')) {
+            [baseAsset, quoteAsset] = order.symbol.split('/');
+        } else if (order.symbol.includes('-')) {
+            [baseAsset, quoteAsset] = order.symbol.split('-');
+        }
+    }
+
+    let feeAsset = baseAsset; // Default fallback
 
     if (order.side === 'BUY') {
-        // Fee deducted from Received Asset (SOL/MOCK)
+        // Fee deducted from Received Asset (Base)
         fee = qty * feeRate;
-        feeAsset = 'MOCK'; // Should match the Base Asset, simplifying to SOL/MOCK.
-        // Or strictly: order.symbol.split('/')[0] or similar. Assuming MOCK or SOL.
+        feeAsset = baseAsset;
 
         const netQty = qty - fee;
 
-        // Deduct USDT (Cost), Add MOCK (Net)
-        if (exchangeState.balances['USDT']) {
-            exchangeState.balances['USDT'].free -= cost;
-            exchangeState.balances['USDT'].total -= cost;
+        // Deduct Quote (Cost), Add Base (Net)
+        if (exchangeState.balances[quoteAsset]) {
+            exchangeState.balances[quoteAsset].free -= cost;
+            exchangeState.balances[quoteAsset].total -= cost;
         }
-        if (!exchangeState.balances['MOCK']) exchangeState.balances['MOCK'] = { free: 0, locked: 0, total: 0 };
-        exchangeState.balances['MOCK'].free += netQty;
-        exchangeState.balances['MOCK'].total += netQty;
+        if (!exchangeState.balances[baseAsset]) exchangeState.balances[baseAsset] = { free: 0, locked: 0, total: 0 };
+        exchangeState.balances[baseAsset].free += netQty;
+        exchangeState.balances[baseAsset].total += netQty;
 
-        console.log(`[MockExchange] Balances Updated: -${cost} USDT, +${netQty} MOCK (Fee: ${fee} ${feeAsset})`);
+        console.log(`[MockExchange] Balances Updated: -${cost} ${quoteAsset}, +${netQty} ${baseAsset} (Fee: ${fee} ${feeAsset})`);
 
     } else if (order.side === 'SELL') {
-        // Fee deducted from Received Asset (USDT)
+        // Fee deducted from Received Asset (Quote)
         fee = cost * feeRate;
-        feeAsset = 'USDT';
+        feeAsset = quoteAsset;
 
         const netCost = cost - fee;
 
-        // Deduct MOCK (Qty), Add USDT (Net)
-        if (exchangeState.balances['MOCK']) {
-            exchangeState.balances['MOCK'].free -= qty;
-            exchangeState.balances['MOCK'].total -= qty;
+        // Deduct Base (Qty), Add Quote (Net)
+        if (exchangeState.balances[baseAsset]) {
+            exchangeState.balances[baseAsset].free -= qty;
+            exchangeState.balances[baseAsset].total -= qty;
         }
-        if (!exchangeState.balances['USDT']) exchangeState.balances['USDT'] = { free: 0, locked: 0, total: 0 };
-        exchangeState.balances['USDT'].free += netCost;
-        exchangeState.balances['USDT'].total += netCost;
+        if (!exchangeState.balances[quoteAsset]) exchangeState.balances[quoteAsset] = { free: 0, locked: 0, total: 0 };
+        exchangeState.balances[quoteAsset].free += netCost;
+        exchangeState.balances[quoteAsset].total += netCost;
 
-        console.log(`[MockExchange] Balances Updated: -${qty} MOCK, +${netCost} USDT (Fee: ${fee} ${feeAsset})`);
+        console.log(`[MockExchange] Balances Updated: -${qty} ${baseAsset}, +${netCost} ${quoteAsset} (Fee: ${fee} ${feeAsset})`);
     }
 
     // Correct Fills with Actual Fee
@@ -429,21 +448,25 @@ function fillOrder(order) {
         commissionAsset: feeAsset
     }];
 
-    console.log(`[MockExchange] Order ${order.side} FILLED @ ${fillPrice}`);
+    const oid = order.id || order.orderId; // Normalize ID
+    console.log(`[MockExchange] Order ${order.side} FILLED @ ${fillPrice} (ID: ${oid})`);
 
-    // Add to history
-    // exchangeState.orders.push(order); // Don't allow dupe push if it was already in open
-    if (!exchangeState.orders.find(o => o.orderId === order.orderId)) {
+    // Add to history (CRITICAL FIX: Ensure ID type match & Key match)
+    // Coerce to string for comparison to be safe
+    // Check both potential keys in history objects
+    if (!exchangeState.orders.find(o => {
+        const existingOid = o.id || o.orderId;
+        return existingOid.toString() === oid.toString();
+    })) {
         exchangeState.orders.push(order);
+        console.log(`[MockExchange] Order ${oid} added to History (Fix).`);
     }
 
     // [FIX] Broadcast the execution report (filled order) immediately
-    // The bot listens to 'executionReport' or 'orders' update.
-    // If we just send the list of OPEN orders, the bot only knows it's gone.
-    // We should send a specific event for the filled order if possible, 
-    // OR ensure the bot polls history. 
-    // BUT the best way for "Instant" reaction is to push the filled order state via WS.
     broadcastUpdate('executionReport', order);
+
+    // [NEW] Broadcast Balance Update (for Simulation UI)
+    broadcastUpdate('balance', exchangeState.balances);
 }
 
 function matchOrders() {
@@ -452,6 +475,9 @@ function matchOrders() {
     let Matched = false;
 
     // We process a copy to allow splice
+    // [Debug] Log Open Orders count before match
+    // console.log(`[MockExchange] Matching orders... Open: ${exchangeState.openOrders.length}`);
+
     [...exchangeState.openOrders].forEach(order => {
         if (order.type !== 'LIMIT') return;
 
@@ -463,11 +489,16 @@ function matchOrders() {
         }
 
         if (shouldFill) {
+            console.log(`[MockExchange] Matched Order ${order.orderId} (${order.side} @ ${order.price}) vs Price ${currentPrice}`);
             fillOrder(order);
             // Remove from open
             const idx = exchangeState.openOrders.indexOf(order);
-            if (idx > -1) exchangeState.openOrders.splice(idx, 1);
-            Matched = true;
+            if (idx > -1) {
+                exchangeState.openOrders.splice(idx, 1);
+                Matched = true;
+            } else {
+                console.error(`[MockExchange] CRITICAL: Order ${order.orderId} not found in openOrders during splice!`);
+            }
         }
     });
 
