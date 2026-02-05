@@ -417,7 +417,7 @@ const getBotDetails = async (req, res) => {
         // 4. Fetch Recent Trades from DB (Source of Truth)
         try {
             const tradesQuery = await pool.query(`
-                SELECT order_id, side, price, quantity, realized_pnl, executed_at as time, 'taker' as role
+                SELECT order_id, side, price, quantity as qty, quantity, realized_pnl, executed_at as time, 'taker' as role
                 FROM trade_history
                 WHERE bot_id = $1
                 ORDER BY executed_at DESC
@@ -428,7 +428,21 @@ const getBotDetails = async (req, res) => {
             console.error("Failed to fetch trades from DB:", e.message);
         }
 
-        // 4. Fetch Sparkline/History from DB (Optional, for chart)
+        // 5. Fetch ALL Grid Orders (Raw Table View)
+        let raw_grid_orders = [];
+        try {
+            const rawOrdersQuery = await pool.query(`
+                SELECT bot_id, order_id, price, side, quantity, status, created_at, updated_at, replacement_placed
+                FROM grid_orders
+                WHERE bot_id = $1
+                ORDER BY created_at DESC
+            `, [id]);
+            raw_grid_orders = rawOrdersQuery.rows;
+        } catch (e) {
+            console.error("Failed to fetch raw grid orders from DB:", e.message);
+        }
+
+        // 6. Fetch Sparkline/History from DB (Optional, for chart)
         let sparkline = [];
         try {
             const sparkRes = await pool.query(
@@ -444,8 +458,10 @@ const getBotDetails = async (req, res) => {
         res.json({
             ...bot,
             holdings,
-            open_orders: open_orders,
+            open_orders,
             recent_trades,
+            grid_orders: raw_grid_orders,
+            additional_stats,
             sparkline,
             // Flag to UI that this data comes from live engine
             live_data_available: true
@@ -453,7 +469,7 @@ const getBotDetails = async (req, res) => {
 
     } catch (err) {
         console.error(err);
-        res.status(500).send('Server Error');
+        res.status(500).json({ message: 'Server error' });
     }
 };
 

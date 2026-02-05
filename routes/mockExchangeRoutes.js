@@ -13,7 +13,7 @@ let exchangeState = {
         'MOCK': { free: 10000.0, locked: 0.0, total: 10000.0 }
     },
     orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
-    orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
+    trades: [], // [NEW] Track recent trades
     openOrders: [],
     isAutoMode: false // [NEW] Auto-Movement State
 };
@@ -467,6 +467,19 @@ function fillOrder(order) {
 
     // [NEW] Broadcast Balance Update (for Simulation UI)
     broadcastUpdate('balance', exchangeState.balances);
+
+    // [NEW] Record & Broadcast Trade History (for Simulation UI Sync)
+    const trade = {
+        orderId: order.orderId || order.id,
+        symbol: order.symbol,
+        side: order.side,
+        price: fillPrice.toString(),
+        qty: order.origQty,
+        time: Date.now()
+    };
+    exchangeState.trades.unshift(trade);
+    if (exchangeState.trades.length > 50) exchangeState.trades.pop();
+    broadcastUpdate('trades', exchangeState.trades);
 }
 
 function matchOrders() {
@@ -506,5 +519,17 @@ function matchOrders() {
         broadcastUpdate('orders', exchangeState.openOrders);
     }
 }
+
+// [NEW] Export Connection Handler for Initial Snapshot
+router.handleConnection = (ws) => {
+    // Wait for Open state
+    if (ws.readyState === 1) { // OPEN
+        // Send Snapshots
+        ws.send(JSON.stringify({ type: 'orders', orders: exchangeState.openOrders }));
+        ws.send(JSON.stringify({ type: 'trades', trades: exchangeState.trades }));
+        ws.send(JSON.stringify({ type: 'price', price: exchangeState.price }));
+        ws.send(JSON.stringify({ type: 'balance', balance: exchangeState.balances }));
+    }
+};
 
 module.exports = router;

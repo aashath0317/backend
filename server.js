@@ -263,6 +263,11 @@ const startServer = async () => {
         // Initial Message
         ws.send(JSON.stringify({ type: 'welcome', message: 'Connected to Mock Exchange Stream' }));
 
+        // [NEW] Send Initial Snapshots via Router Logic
+        if (mockExchangeRoutes.handleConnection) {
+            mockExchangeRoutes.handleConnection(ws);
+        }
+
         ws.on('close', () => console.log('[MockWS] Client disconnected'));
     });
 
