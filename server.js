@@ -12,6 +12,19 @@ const { getAuthenticatedExchange, clearAllCaches } = require('./utils/exchangeCa
 // Load env vars
 dotenv.config();
 
+// --- GLOBAL ERROR HANDLERS ---
+process.on('uncaughtException', (err) => {
+    console.error('❌ UNCAUGHT EXCEPTION:', err);
+    // Log to file if possible, then exit
+    if (logFile) logFile.write(`[${new Date().toISOString()}] [CRITICAL] Uncaught Exception: ${err.message}\n${err.stack}\n`);
+    process.exit(1);
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('❌ UNHANDLED REJECTION:', reason);
+    if (logFile) logFile.write(`[${new Date().toISOString()}] [CRITICAL] Unhandled Rejection: ${reason}\n`);
+});
+
 // --- CUSTOM LOGGING START ---
 const fs = require('fs');
 const path = require('path');
@@ -47,6 +60,7 @@ const blogRoutes = require('./routes/blogRoutes');
 const partnerRoutes = require('./routes/partnerRoutes');
 // [NEW] Mock Exchange Route
 const mockExchangeRoutes = require('./routes/mockExchangeRoutes');
+const waitlistRoutes = require('./routes/waitlistRoutes'); // [NEW] Waitlist
 const sendEmail = require('./utils/sendEmail');
 const {
     getWelcomeEmailHtml,
@@ -73,6 +87,7 @@ app.use('/api/partner', partnerRoutes);
 
 // [NEW] Mount Mock Exchange (Simulated Binance API)
 app.use('/mock', mockExchangeRoutes);
+app.use('/api/waitlist', waitlistRoutes); // [NEW]
 
 // --- TEST EMAIL ROUTES (DEV ONLY) ---
 app.post('/api/test-email', async (req, res) => {

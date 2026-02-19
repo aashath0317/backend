@@ -4,8 +4,15 @@ const getBaseEmailHtml = (content) => {
 <html>
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="supported-color-schemes" content="light dark">
   <title>Fydblock Notification</title>
   <style>
+    :root {
+      color-scheme: light dark;
+      supported-color-schemes: light dark;
+    }
     body {
       margin: 0;
       padding: 0;
@@ -341,6 +348,43 @@ const getPasswordResetEmailHtml = (resetUrl) => {
   return getBaseEmailHtml(content);
 };
 
+// 8. Waitlist Confirmation
+const getWaitlistConfirmationEmailHtml = (email) => {
+  const content = `
+      <h1>You're on the list!</h1>
+      <p>Hello,</p>
+      <p>Thanks for joining the Fydblock waitlist using <strong>${email}</strong>.</p>
+      <p>We're working hard to bring you the best automated trading experience. We'll verify your eligibility and notify you as soon as spots open up.</p>
+      
+      <div style="text-align: center; margin: 30px 0;">
+          <p style="color: #00FF9D; font-weight: bold;">Priority Access Status: CONFIRMED</p>
+      </div>
+
+      <p>In the meantime, follow us on social media for updates.</p>
+    `;
+  return getBaseEmailHtml(content);
+};
+
+
+
+// 9. General Notification
+const getGeneralNotificationEmailHtml = (message) => {
+  // Split message by newlines and wrap in p tags for better styling control
+  const formattedMessage = message.split('\n').map(line =>
+    line.trim() ? `<p style="color: #ffffff !important; margin: 0 0 10px 0; font-size: 14px; line-height: 1.6;">${line}</p>` : '<br>'
+  ).join('');
+
+  const content = `
+      <h1>Waitlist Update</h1>
+      <p>Hello,</p>
+      <div style="background-color: rgba(255, 255, 255, 0.05); padding: 20px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.1);">
+        ${formattedMessage}
+      </div>
+      <p style="margin-top: 20px;">Thank you for your patience and support.</p>
+    `;
+  return getBaseEmailHtml(content);
+};
+
 module.exports = {
   getWelcomeEmailHtml,
   getNewLoginEmailHtml,
@@ -348,5 +392,7 @@ module.exports = {
   getTargetReachedEmailHtml,
   getPaymentConfirmedEmailHtml,
   getPaymentFailedEmailHtml,
-  getPasswordResetEmailHtml
+  getPasswordResetEmailHtml,
+  getWaitlistConfirmationEmailHtml,
+  getGeneralNotificationEmailHtml
 };

@@ -15,7 +15,16 @@ let exchangeState = {
     orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
     trades: [], // [NEW] Track recent trades
     openOrders: [],
-    isAutoMode: false // [NEW] Auto-Movement State
+    isAutoMode: false, // [NEW] Auto-Movement State
+    autoConfig: {
+        mode: 'random', // 'random' or 'range'
+        lower: 95.0,
+        upper: 105.0,
+        interval: 2000,
+        volatility: 0.002, // [NEW] 0.2% jump size
+        step: 0.1,
+        direction: 1 // 1 for up, -1 for down (range mode)
+    }
 };
 
 // --- Auto-Movement Loop ---
@@ -27,36 +36,84 @@ const generateUniqueId = () => {
     return `${now}${orderIdCounter.toString().padStart(3, '0')}`;
 };
 
-const startAutoMovement = () => {
+const startAutoMovement = (config = {}) => {
     if (autoInterval) clearInterval(autoInterval);
-    exchangeState.isAutoMode = true;
-    console.log("[MockExchange] Auto-Movement STARTED");
 
-    autoInterval = setInterval(() => {
+    // Merge new config if provided
+    if (config.mode) exchangeState.autoConfig.mode = config.mode;
+    if (config.lower !== undefined) exchangeState.autoConfig.lower = parseFloat(config.lower);
+    if (config.upper !== undefined) exchangeState.autoConfig.upper = parseFloat(config.upper);
+    if (config.interval !== undefined) exchangeState.autoConfig.interval = Math.max(50, parseInt(config.interval));
+    if (config.volatility !== undefined) exchangeState.autoConfig.volatility = parseFloat(config.volatility);
+
+    exchangeState.isAutoMode = true;
+    console.log(`[MockExchange] Auto-Movement STARTED (Mode: ${exchangeState.autoConfig.mode}, Interval: ${exchangeState.autoConfig.interval}ms)`);
+
+    const runTick = () => {
         if (!exchangeState.isAutoMode) {
-            clearInterval(autoInterval);
+            if (autoInterval) clearInterval(autoInterval);
             return;
         }
 
-        // Random Walk: +/- 0.1% volatility
-        const change = (Math.random() - 0.5) * (exchangeState.price * 0.002);
-        exchangeState.price += change;
+        if (exchangeState.autoConfig.mode === 'range') {
+            // Range Movement (Oscillation)
+            const { lower, upper, direction } = exchangeState.autoConfig;
+
+            // Calculate a smoother step based on range and number of steps desired?
+            // Or just a fixed small step. Let's use a percentage of price for consistency.
+            const range = upper - lower;
+            // Aim for ~100 steps across the range for smoothness?
+            const step = range / 100;
+
+            exchangeState.price += step * direction;
+
+            // Bounce check
+            if (exchangeState.price >= upper) {
+                exchangeState.price = upper;
+                exchangeState.autoConfig.direction = -1;
+            } else if (exchangeState.price <= lower) {
+                exchangeState.price = lower;
+                exchangeState.autoConfig.direction = 1;
+            }
+        } else if (exchangeState.autoConfig.mode === 'range-random') {
+            // Random Walk within specific bounds
+            const { lower, upper, volatility } = exchangeState.autoConfig;
+            const change = (Math.random() - 0.5) * (exchangeState.price * volatility);
+            let nextPrice = exchangeState.price + change;
+
+            // Clamp
+            if (nextPrice > upper) nextPrice = upper;
+            if (nextPrice < lower) nextPrice = lower;
+
+            exchangeState.price = nextPrice;
+        } else {
+            // Random Walk: Standard Volatility
+            const volatility = exchangeState.autoConfig.volatility || 0.002;
+            const change = (Math.random() - 0.5) * (exchangeState.price * volatility);
+            exchangeState.price += change;
+        }
 
         // Ensure price checks
         if (exchangeState.price < 0.01) exchangeState.price = 0.01;
-
-        // Trigger Log
-        // console.log(`[MockExchange] Tick: ${exchangeState.price.toFixed(2)}`);
 
         // Match & Broadcast
         matchOrders();
         broadcastUpdate('price', exchangeState.price);
 
-    }, 2000); // Update every 2 seconds
+        // Schedule next tick if interval changed or for the first time
+        // Using setTimeout for variable intervals and better control
+        autoInterval = setTimeout(runTick, exchangeState.autoConfig.interval);
+    };
+
+    autoInterval = setTimeout(runTick, exchangeState.autoConfig.interval);
 };
 
 const stopAutoMovement = () => {
-    if (autoInterval) clearInterval(autoInterval);
+    if (autoInterval) {
+        clearTimeout(autoInterval);
+        clearInterval(autoInterval); // Just in case
+    }
+    autoInterval = null;
     exchangeState.isAutoMode = false;
     console.log("[MockExchange] Auto-Movement STOPPED");
 };
@@ -116,13 +173,17 @@ router.post('/control/reset', (req, res) => {
 
 // Auto Control
 router.post('/control/toggle', (req, res) => {
-    const { enabled } = req.body;
+    const { enabled, mode, lower, upper, interval, volatility } = req.body;
     if (enabled) {
-        startAutoMovement();
+        startAutoMovement({ mode, lower, upper, interval, volatility });
     } else {
         stopAutoMovement();
     }
-    res.json({ message: `Auto-Movement ${enabled ? 'STARTED' : 'STOPPED'}`, isAutoMode: exchangeState.isAutoMode });
+    res.json({
+        message: `Auto-Movement ${enabled ? 'STARTED' : 'STOPPED'}`,
+        isAutoMode: exchangeState.isAutoMode,
+        autoConfig: exchangeState.autoConfig
+    });
 });
 
 // --- Mock Binance API Endpoints (Bot) ---
