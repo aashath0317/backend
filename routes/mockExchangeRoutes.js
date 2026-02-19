@@ -228,7 +228,16 @@ router.post('/order', (req, res) => {
     };
 
     // Simple execution using the shared matching engine
-    // Normalize optional fields
+    // FIX: For MARKET BUY, quantity is in quote currency (USDT). Convert to base.
+    if (newOrder.type === 'MARKET' && newOrder.side === 'BUY') {
+        const quoteAmount = parseFloat(quantity);
+        const baseQty = quoteAmount / exchangeState.price;
+        newOrder.amount = baseQty.toString();
+        newOrder.origQty = baseQty.toString();
+        newOrder.remaining = baseQty.toString();
+        console.log(`[MockExchange] Market BUY: Converting ${quoteAmount} USDT -> ${baseQty.toFixed(6)} base @ ${exchangeState.price}`);
+    }
+
     if (newOrder.type === 'MARKET') {
         fillOrder(newOrder);
     } else if (newOrder.type === 'LIMIT') {
@@ -362,6 +371,14 @@ router.post('/api/v3/order', (req, res) => {
         side: orderSide,
         fills: []
     };
+
+    // FIX: For MARKET BUY, quantity is in quote currency (USDT). Convert to base.
+    if (orderType === 'MARKET' && orderSide === 'BUY') {
+        const baseQty = qty / exchangeState.price;
+        newOrder.origQty = baseQty.toString();
+        newOrder.executedQty = "0.00000000";
+        console.log(`[MockExchange] API Market BUY: Converting ${qty} USDT -> ${baseQty.toFixed(6)} base @ ${exchangeState.price}`);
+    }
 
     // Simple execution logic
     if (orderType === 'MARKET') {
