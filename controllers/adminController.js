@@ -432,7 +432,7 @@ const getBotDetails = async (req, res) => {
         let raw_grid_orders = [];
         try {
             const rawOrdersQuery = await pool.query(`
-                SELECT bot_id, order_id, price, side, quantity, quantity_in_order, status, created_at, updated_at, replacement_placed, trail_down_verification, trail_down_count
+                SELECT bot_id, order_id, price, side, quantity, quantity_in_order, status, created_at, updated_at, replacement_placed, trail_down_verification, trail_down_count, entry
                 FROM grid_orders
                 WHERE bot_id = $1
                 ORDER BY price DESC
