@@ -45,8 +45,24 @@ function getPublicExchange(exchangeId, sandbox = false) {
         enableRateLimit: true
     });
 
-    if (sandbox && exchange.has['sandbox']) {
-        exchange.setSandboxMode(true);
+    if (sandbox) {
+        if (normalizedId === 'bybit') {
+            // Manual Bybit Demo Trading Support
+            if (typeof exchange.enableDemoTrading === 'function') {
+                exchange.enableDemoTrading(true);
+            } else {
+                exchange.setSandboxMode(true);
+                exchange.urls.api = {
+                    spot: 'https://api-demo.bybit.com',
+                    futures: 'https://api-demo.bybit.com',
+                    v2: 'https://api-demo.bybit.com',
+                    public: 'https://api-demo.bybit.com',
+                    private: 'https://api-demo.bybit.com'
+                };
+            }
+        } else if (exchange.has['sandbox']) {
+            exchange.setSandboxMode(true);
+        }
     }
 
     publicExchangeCache.set(cacheKey, exchange);
@@ -103,7 +119,21 @@ function getAuthenticatedExchange({ exchangeId, userId, apiKey, apiSecret, passw
     });
 
     if (sandbox) {
-        if (exchange.has['sandbox']) {
+        if (normalizedId === 'bybit') {
+            // Manual Bybit Demo Trading Support
+            if (typeof exchange.enableDemoTrading === 'function') {
+                exchange.enableDemoTrading(true);
+            } else {
+                exchange.setSandboxMode(true);
+                exchange.urls.api = {
+                    spot: 'https://api-demo.bybit.com',
+                    futures: 'https://api-demo.bybit.com',
+                    v2: 'https://api-demo.bybit.com',
+                    public: 'https://api-demo.bybit.com',
+                    private: 'https://api-demo.bybit.com'
+                };
+            }
+        } else if (exchange.has['sandbox']) {
             exchange.setSandboxMode(true);
         } else if (normalizedId === 'okx') {
             // Manual OKX Sandbox

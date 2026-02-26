@@ -169,6 +169,7 @@ const getSupportedExchanges = (req, res) => {
 
 const addExchange = async (req, res) => {
     const { exchange_name, api_key, api_secret, passphrase } = req.body;
+    console.log(`[DEBUG addExchange] exchange_name="${exchange_name}", api_key starts with="${api_key?.substring(0, 6)}..."`);
     try {
         const exchangeId = exchange_name.replace('_paper', '').toLowerCase();
 
@@ -184,7 +185,22 @@ const addExchange = async (req, res) => {
 
             // Test connection immediately
             if (exchange_name.includes('_paper')) {
-                if (ex.has['sandbox']) {
+                if (exchangeId === 'bybit') {
+                    // Manual Bybit Demo Trading Support
+                    if (typeof ex.enableDemoTrading === 'function') {
+                        ex.enableDemoTrading(true);
+                    } else {
+                        // Fallback in case CCXT version is old
+                        ex.setSandboxMode(true);
+                        ex.urls.api = {
+                            spot: 'https://api-demo.bybit.com',
+                            futures: 'https://api-demo.bybit.com',
+                            v2: 'https://api-demo.bybit.com',
+                            public: 'https://api-demo.bybit.com',
+                            private: 'https://api-demo.bybit.com'
+                        };
+                    }
+                } else if (ex.has['sandbox']) {
                     ex.setSandboxMode(true);
                 } else if (exchangeId === 'okx') {
                     // Manual OKX Sandbox
@@ -206,31 +222,6 @@ const addExchange = async (req, res) => {
 
         } else {
             return res.status(400).json({ message: 'Invalid exchange' });
-        }
-
-        // VERIFY KEYS WITH CCXT
-        try {
-            let ccxtId = exchange_name.replace('_paper', '');
-            if (!ccxt[ccxtId]) {
-                return res.status(400).json({ message: 'Invalid exchange name' });
-            }
-
-            const exchange = new ccxt[ccxtId]();
-            exchange.apiKey = api_key;
-            exchange.secret = api_secret;
-            if (passphrase) exchange.password = passphrase;
-
-            if (exchange_name.includes('_paper')) {
-                exchange.setSandboxMode(true);
-            }
-
-            // Attempt to fetch balance to verify credentials
-            await exchange.fetchBalance();
-
-        } catch (verificationError) {
-            console.error(`Exchange verification failed for ${exchange_name}:`, verificationError.message);
-            // Return specific error message from exchange
-            return res.status(400).json({ message: `Verification failed: ${verificationError.message}` });
         }
 
         const encryptedKey = encrypt(api_key);
@@ -707,7 +698,7 @@ const deleteBot = async (req, res) => {
 // ============================================================
 
 const getUserBots = async (req, res) => {
-    const { mode = 'live' } = req.query;
+    const { mode = 'live', exchange = 'ALL' } = req.query;
     try {
         const botsQuery = await pool.query(`
             SELECT b.*, ue.exchange_name 
@@ -719,7 +710,12 @@ const getUserBots = async (req, res) => {
 
         const filteredBots = botsQuery.rows.filter(bot => {
             const cfg = typeof bot.config === 'string' ? JSON.parse(bot.config || '{}') : bot.config;
-            return (cfg.mode || 'live') === mode;
+            let matchExchange = true;
+            if (exchange !== 'ALL') {
+                const exName = bot.exchange_name ? bot.exchange_name.toUpperCase().replace('_PAPER', '') : 'UNKNOWN';
+                matchExchange = exName === exchange.toUpperCase();
+            }
+            return (cfg.mode || 'live') === mode && matchExchange;
         });
 
         // Enhance with Sparkline Data
@@ -788,7 +784,7 @@ const getUserBots = async (req, res) => {
 };
 
 const getDashboard = async (req, res) => {
-    const { mode = 'live', timeframe = '1d' } = req.query; // Default to 1d
+    const { mode = 'live', timeframe = '1d', exchange = 'ALL' } = req.query; // Default to 1d
     try {
         // 1. Fetch User's Bots
         const botsQuery = await pool.query(`
@@ -801,7 +797,12 @@ const getDashboard = async (req, res) => {
 
         const filteredBots = botsQuery.rows.filter(bot => {
             const cfg = typeof bot.config === 'string' ? JSON.parse(bot.config || '{}') : bot.config;
-            return (cfg.mode || 'live') === mode;
+            let matchExchange = true;
+            if (exchange !== 'ALL') {
+                const exName = bot.exchange_name ? bot.exchange_name.toUpperCase().replace('_PAPER', '') : 'UNKNOWN';
+                matchExchange = exName === exchange.toUpperCase();
+            }
+            return (cfg.mode || 'live') === mode && matchExchange;
         });
 
 
@@ -946,17 +947,30 @@ const getDashboard = async (req, res) => {
         // 4. Calculate Portfolio Stats (Assets Value & 30d PnL)
         // This comes from portfolio_snapshots (Equity) for history, and Live CCXT for current
         let portfolioHistoryQuery;
-        if (mode === 'live') {
-            portfolioHistoryQuery = await pool.query(
-                `SELECT total_value, recorded_at FROM portfolio_snapshots WHERE user_id = $1 AND mode = 'live' ORDER BY recorded_at ASC`,
-                [req.user.id]
-            );
+
+        // Build History Query based on exchange parameter
+        let histModeTable = mode === 'live' ? 'portfolio_snapshots_live' : 'portfolio_snapshots_paper';
+
+        if (exchange === 'ALL') {
+            // Aggregate totals across all exchanges grouped by recorded_at timestamp
+            // NOTE: We group by DATE_TRUNC('hour', recorded_at) to bucket them properly if snapped at slightly different ms
+            portfolioHistoryQuery = await pool.query(`
+                SELECT SUM(total_value) as total_value, DATE_TRUNC('hour', recorded_at) as recorded_at
+                FROM ${histModeTable}
+                WHERE user_id = $1
+                GROUP BY DATE_TRUNC('hour', recorded_at)
+                ORDER BY recorded_at ASC
+            `, [req.user.id]);
         } else {
-            portfolioHistoryQuery = await pool.query(
-                `SELECT total_value, recorded_at FROM portfolio_snapshots_paper WHERE user_id = $1 ORDER BY recorded_at ASC`,
-                [req.user.id]
-            );
+            // Fetch history for specific exchange
+            portfolioHistoryQuery = await pool.query(`
+                SELECT total_value, recorded_at 
+                FROM ${histModeTable}
+                WHERE user_id = $1 AND exchange_name ILIKE $2
+                ORDER BY recorded_at ASC
+            `, [req.user.id, `%${exchange}%`]);
         }
+
         const portfolioHistory = portfolioHistoryQuery.rows;
 
         // Default to Snapshot or Investment
@@ -971,73 +985,96 @@ const getDashboard = async (req, res) => {
             // Get Keys
             let keyQuery = 'SELECT * FROM user_exchanges WHERE user_id = $1 ';
             keyQuery += mode === 'paper' ? "AND exchange_name LIKE '%_paper' " : "AND exchange_name NOT LIKE '%_paper' ";
-            keyQuery += 'ORDER BY created_at DESC LIMIT 1';
+            const queryParams = [req.user.id];
 
-            const keysRes = await pool.query(keyQuery, [req.user.id]);
+            if (exchange !== 'ALL') {
+                keyQuery += `AND exchange_name ILIKE $2 `;
+                queryParams.push(`%${exchange}%`);
+            }
+
+            keyQuery += 'ORDER BY created_at DESC';
+            console.log(`[getDashboard] mode: ${mode}, exchange param: ${exchange}`);
+            console.log(`[getDashboard] keyQuery: ${keyQuery}, params:`, queryParams);
+
+            const keysRes = await pool.query(keyQuery, queryParams);
 
             if (keysRes.rows.length > 0) {
-                const exData = keysRes.rows[0];
-                const exchangeId = exData.exchange_name.replace('_paper', '').toLowerCase();
-                const apiKey = decrypt(exData.api_key);
-                const apiSecret = decrypt(exData.api_secret);
-                const password = exData.passphrase ? decrypt(exData.passphrase) : undefined;
+                let aggregateLiveTotal = 0;
+                let aggregateLiveAvailable = 0;
+                let aggregateLiveLocked = 0;
 
-                if (ccxt[exchangeId]) {
-                    const exchange = getAuthenticatedExchange({
-                        exchangeId,
-                        userId: req.user.id,
-                        apiKey,
-                        apiSecret,
-                        password,
-                        sandbox: mode === 'paper'
-                    });
+                await Promise.all(keysRes.rows.map(async (exData) => {
+                    try {
+                        console.log(`[getDashboard] Aggregating balance for exchange key: ${exData.exchange_name}`);
+                        const exchangeId = exData.exchange_name.replace('_paper', '').toLowerCase();
+                        const apiKey = decrypt(exData.api_key);
+                        const apiSecret = decrypt(exData.api_secret);
+                        const password = exData.passphrase ? decrypt(exData.passphrase) : undefined;
 
-                    const balanceData = await exchange.fetchBalance();
-                    const totalBal = balanceData.total || {};
-                    const freeBal = balanceData.free || {};
+                        if (ccxt[exchangeId]) {
+                            const exchangeInstance = getAuthenticatedExchange({
+                                exchangeId,
+                                userId: req.user.id,
+                                apiKey,
+                                apiSecret,
+                                password,
+                                sandbox: mode === 'paper'
+                            });
 
-                    // Fetch Tickers for conversion
-                    const assets = Object.keys(totalBal).filter(k => totalBal[k] > 0);
-                    const symbolsToFetch = assets
-                        .filter(a => !['USDT', 'USDC', 'BUSD', 'DAI'].includes(a.toUpperCase()))
-                        .map(a => `${a}/USDT`);
+                            const balanceData = await exchangeInstance.fetchBalance();
+                            const totalBal = balanceData.total || {};
+                            const freeBal = balanceData.free || {};
 
-                    let tickers = {};
-                    if (symbolsToFetch.length > 0) {
-                        try { tickers = await exchange.fetchTickers(symbolsToFetch); } catch (e) { }
-                    }
+                            // Fetch Tickers for conversion
+                            const assets = Object.keys(totalBal).filter(k => totalBal[k] > 0);
+                            const symbolsToFetch = assets
+                                .filter(a => !['USDT', 'USDC', 'BUSD', 'DAI'].includes(a.toUpperCase()))
+                                .map(a => `${a}/USDT`);
 
-                    // Calculate Totals
-                    let liveTotal = 0;
-                    let liveAvailable = 0;
-                    let liveLocked = 0;
+                            let tickers = {};
+                            if (symbolsToFetch.length > 0) {
+                                try { tickers = await exchangeInstance.fetchTickers(symbolsToFetch); } catch (e) { }
+                            }
 
-                    for (const asset of assets) {
-                        const amount = totalBal[asset];
-                        const free = freeBal[asset] || 0;
-                        const locked = amount - free;
+                            // Calculate Totals For This API Key
+                            let apiLiveTotal = 0;
+                            let apiLiveAvailable = 0;
+                            let apiLiveLocked = 0;
 
-                        let price = 0;
-                        if (['USDT', 'USDC', 'DAI', 'BUSD'].includes(asset.toUpperCase())) {
-                            price = 1.0;
-                        } else {
-                            const pair = `${asset}/USDT`;
-                            if (tickers[pair]) price = tickers[pair].last;
+                            for (const asset of assets) {
+                                const amount = totalBal[asset];
+                                const free = freeBal[asset] || 0;
+                                const locked = amount - free;
+
+                                let price = 0;
+                                if (['USDT', 'USDC', 'DAI', 'BUSD'].includes(asset.toUpperCase())) {
+                                    price = 1.0;
+                                } else {
+                                    const pair = `${asset}/USDT`;
+                                    if (tickers[pair]) price = tickers[pair].last;
+                                }
+
+                                if (price > 0) {
+                                    apiLiveTotal += amount * price;
+                                    apiLiveAvailable += free * price;
+                                    apiLiveLocked += locked * price;
+                                }
+                            }
+
+                            aggregateLiveTotal += apiLiveTotal;
+                            aggregateLiveAvailable += apiLiveAvailable;
+                            aggregateLiveLocked += apiLiveLocked;
                         }
-
-                        if (price > 0) {
-                            liveTotal += amount * price;
-                            liveAvailable += free * price;
-                            liveLocked += locked * price;
-                        }
+                    } catch (keyErr) {
+                        console.error(`[getDashboard] Failed aggregating key ${exData.exchange_name}:`, keyErr.message);
                     }
+                }));
 
-                    // Update values
-                    if (liveTotal > 0) {
-                        currentEquity = liveTotal;
-                        balances.available = liveAvailable;
-                        balances.locked = liveLocked;
-                    }
+                // Update final globals
+                if (aggregateLiveTotal > 0) {
+                    currentEquity = aggregateLiveTotal;
+                    balances.available = aggregateLiveAvailable;
+                    balances.locked = aggregateLiveLocked;
                 }
             }
         } catch (e) {
@@ -1098,38 +1135,49 @@ const getDashboard = async (req, res) => {
 
 // [FIXED] getPortfolio now FORCES API connection for Paper mode
 const getPortfolio = async (req, res) => {
-    const { mode = 'live' } = req.query;
+    const { mode = 'live', exchange: exchangeQuery = 'ALL' } = req.query;
 
     try {
         // 1. Get Keys
         let query = 'SELECT * FROM user_exchanges WHERE user_id = $1 ';
         query += mode === 'paper' ? "AND exchange_name LIKE '%_paper' " : "AND exchange_name NOT LIKE '%_paper' ";
-        query += 'ORDER BY created_at DESC LIMIT 1';
+        const queryParams = [req.user.id];
 
-        const keysQuery = await pool.query(query, [req.user.id]);
+        if (exchangeQuery !== 'ALL') {
+            query += `AND exchange_name ILIKE $2 `;
+            queryParams.push(`%${exchangeQuery}%`);
+        }
 
-        // FORCE ERROR IF NO KEYS (No simulated data allowed for live assets, but return history)
-        if (keysQuery.rows.length === 0) {
+        query += 'ORDER BY created_at DESC';
+        console.log(`[getPortfolio] mode: ${mode}, exchange param: ${exchangeQuery}`);
+        console.log(`[getPortfolio] query: ${query}, params:`, queryParams);
+
+        const keysQuery = await pool.query(query, queryParams);
+
+        // Helper: retrieve history based on the selection logic
+        const fetchHistoryData = async () => {
+            let histModeTable = mode === 'live' ? 'portfolio_snapshots_live' : 'portfolio_snapshots_paper';
             let historyData = [];
             let currentTotal = 0;
             try {
                 let historyQuery;
-                if (mode === 'live') {
-                    historyQuery = await pool.query(
-                        `SELECT total_value, recorded_at FROM portfolio_snapshots 
-                         WHERE user_id = $1 AND mode = 'live'
-                         ORDER BY recorded_at DESC 
-                         LIMIT 24`,
-                        [req.user.id]
-                    );
+                if (exchangeQuery === 'ALL') {
+                    historyQuery = await pool.query(`
+                        SELECT SUM(total_value) as total_value, DATE_TRUNC('hour', recorded_at) as recorded_at
+                        FROM ${histModeTable}
+                        WHERE user_id = $1
+                        GROUP BY DATE_TRUNC('hour', recorded_at)
+                        ORDER BY recorded_at DESC 
+                        LIMIT 24
+                    `, [req.user.id]);
                 } else {
-                    historyQuery = await pool.query(
-                        `SELECT total_value, recorded_at FROM portfolio_snapshots_paper 
-                         WHERE user_id = $1 
-                         ORDER BY recorded_at DESC 
-                         LIMIT 24`,
-                        [req.user.id]
-                    );
+                    historyQuery = await pool.query(`
+                        SELECT total_value, recorded_at 
+                        FROM ${histModeTable}
+                        WHERE user_id = $1 AND exchange_name ILIKE $2
+                        ORDER BY recorded_at DESC 
+                        LIMIT 24
+                    `, [req.user.id, `%${exchangeQuery}%`]);
                 }
 
                 if (historyQuery.rows.length > 0) {
@@ -1139,9 +1187,14 @@ const getPortfolio = async (req, res) => {
                     })).reverse();
                     currentTotal = parseFloat(historyQuery.rows[0].total_value);
                 }
-            } catch (e) {
-                console.error("Portfolio History Error (No Keys):", e);
-            }
+            } catch (e) { console.error("Portfolio History Error:", e); }
+            return { historyData, currentTotal };
+        };
+
+        // FORCE ERROR IF NO KEYS (No simulated data allowed for live assets, but return history)
+        if (keysQuery.rows.length === 0) {
+            console.log(`[getPortfolio] WARNING: No exchange found for exchange parameter '${exchangeQuery}', mode: ${mode}`);
+            const { historyData, currentTotal } = await fetchHistoryData();
 
             return res.json({
                 totalValue: currentTotal,
@@ -1152,207 +1205,230 @@ const getPortfolio = async (req, res) => {
             });
         }
 
-        const exchangeData = keysQuery.rows[0];
-        const exchangeId = exchangeData.exchange_name.replace('_paper', '').toLowerCase();
+        let allAssetsList = [];
+        let allTickersMap = {};
 
-        let exchange;
+        await Promise.all(keysQuery.rows.map(async (exchangeData) => {
+            console.log(`[getPortfolio] Aggregating assets for exchange_name: ${exchangeData.exchange_name}`);
+            const exchangeId = exchangeData.exchange_name.replace('_paper', '').toLowerCase();
 
-        // [MOCK ADAPTER]
-        if (exchangeId === 'mock') {
-            exchange = {
-                has: { sandbox: true },
-                fetchBalance: async () => {
-                    try {
-                        const port = process.env.PORT || 5000;
-                        const res = await axios.get(`http://localhost:${port}/mock/balance`);
-                        const mockBals = res.data;
-                        const result = { total: {}, free: {}, used: {}, info: mockBals };
+            let exchange;
 
-                        // Parse Mock Format: { USDT: { free: 100, locked: 0, total: 100 }, ... }
-                        Object.keys(mockBals).forEach(sym => {
-                            if (mockBals[sym]) {
-                                result.total[sym] = parseFloat(mockBals[sym].total || 0);
-                                result.free[sym] = parseFloat(mockBals[sym].free || 0);
-                                result.used[sym] = parseFloat(mockBals[sym].locked || 0);
-                                result[sym] = {
-                                    free: result.free[sym],
-                                    used: result.used[sym],
-                                    total: result.total[sym]
-                                };
-                            }
-                        });
-                        return result;
-                    } catch (e) {
-                        throw new Error("Mock Server Offline");
-                    }
-                },
-                fetchTickers: async (symbols) => {
-                    try {
-                        const port = process.env.PORT || 5000;
-                        const res = await axios.get(`http://localhost:${port}/mock/price`);
-                        const price = parseFloat(res.data.price);
-                        const tickers = {};
-                        if (Array.isArray(symbols)) {
-                            symbols.forEach(s => {
-                                tickers[s] = { last: price, percentage: 0 };
+            // [MOCK ADAPTER]
+            if (exchangeId === 'mock') {
+                exchange = {
+                    has: { sandbox: true },
+                    fetchBalance: async () => {
+                        try {
+                            const port = process.env.PORT || 5000;
+                            const res = await axios.get(`http://localhost:${port}/mock/balance`);
+                            const mockBals = res.data;
+                            const result = { total: {}, free: {}, used: {}, info: mockBals };
+
+                            // Parse Mock Format: { USDT: { free: 100, locked: 0, total: 100 }, ... }
+                            Object.keys(mockBals).forEach(sym => {
+                                if (mockBals[sym]) {
+                                    result.total[sym] = parseFloat(mockBals[sym].total || 0);
+                                    result.free[sym] = parseFloat(mockBals[sym].free || 0);
+                                    result.used[sym] = parseFloat(mockBals[sym].locked || 0);
+                                    result[sym] = {
+                                        free: result.free[sym],
+                                        used: result.used[sym],
+                                        total: result.total[sym]
+                                    };
+                                }
                             });
+                            return result;
+                        } catch (e) {
+                            throw new Error("Mock Server Offline");
                         }
-                        return tickers;
-                    } catch (e) { return {}; }
-                },
-                fetchOHLCV: async () => [] // Return empty for now
-            };
-        } else {
-            // REAL CCXT LOGIC
-            let apiKey, apiSecret, password;
-            try {
-                apiKey = decrypt(exchangeData.api_key);
-                apiSecret = decrypt(exchangeData.api_secret);
-                password = exchangeData.passphrase ? decrypt(exchangeData.passphrase) : undefined;
-            } catch (e) {
-                return res.status(500).json({ message: "Key Decryption Error" });
+                    },
+                    fetchTickers: async (symbols) => {
+                        try {
+                            const port = process.env.PORT || 5000;
+                            const res = await axios.get(`http://localhost:${port}/mock/price`);
+                            const price = parseFloat(res.data.price);
+                            const tickers = {};
+                            if (Array.isArray(symbols)) {
+                                symbols.forEach(s => {
+                                    tickers[s] = { last: price, percentage: 0 };
+                                });
+                            }
+                            return tickers;
+                        } catch (e) { return {}; }
+                    },
+                    fetchOHLCV: async () => [] // Return empty for now
+                };
+            } else {
+                // REAL CCXT LOGIC
+                let apiKey, apiSecret, password;
+                try {
+                    apiKey = decrypt(exchangeData.api_key);
+                    apiSecret = decrypt(exchangeData.api_secret);
+                    password = exchangeData.passphrase ? decrypt(exchangeData.passphrase) : undefined;
+                } catch (e) {
+                    return res.status(500).json({ message: "Key Decryption Error" });
+                }
+
+                if (!ccxt[exchangeId]) return res.status(400).json({ message: 'Exchange not supported' });
+
+                // Use cached exchange instance
+                exchange = getAuthenticatedExchange({
+                    exchangeId,
+                    userId: req.user.id,
+                    apiKey,
+                    apiSecret,
+                    password,
+                    sandbox: mode === 'paper'
+                });
+
+                // Check if exchange supports sandbox (for error message)
+                if (mode === 'paper' && !exchange.has['sandbox'] && exchangeId !== 'okx') {
+                    return res.json({ totalValue: 0, assets: [], error: "This exchange does not support Testnet via API." });
+                }
             }
 
-            if (!ccxt[exchangeId]) return res.status(400).json({ message: 'Exchange not supported' });
+            // 2. Fetch Real Balance
+            let balanceData = {};
+            try {
+                balanceData = await exchange.fetchBalance();
+            } catch (e) {
+                console.error(`CCXT Balance Error (${mode}):`, e.message);
+                return res.json({ totalValue: 0, assets: [], error: "Failed to fetch balance from exchange." });
+            }
 
-            // Use cached exchange instance
-            exchange = getAuthenticatedExchange({
-                exchangeId,
-                userId: req.user.id,
-                apiKey,
-                apiSecret,
-                password,
-                sandbox: mode === 'paper'
+            // 2a. Fetch Real-Time Allocations from Trading Engine
+            // This includes Locked Orders + Internal Bot Reserves
+            let reservedBalances = {};
+            try {
+                const engineUrl = process.env.TRADING_ENGINE_URL || "http://127.0.0.1:8000";
+                console.log(`[Portfolio] Fetching Allocations... URL: ${engineUrl} Mode: ${mode}`);
+
+                const allocRes = await axios.get(`${engineUrl}/allocations`, { params: { mode } });
+                reservedBalances = allocRes.data || {};
+                console.log(`[Portfolio] Engine Allocations Received:`, reservedBalances);
+            } catch (e) {
+                console.error("[Portfolio] Failed to fetch engine allocations:", e.message);
+                if (e.response) {
+                    console.error("   Status:", e.response.status);
+                    console.error("   Data:", e.response.data);
+                }
+            }
+
+            const assetsList = [];
+            const balances = balanceData.total || {};
+            const freeBalances = balanceData.free || {};
+
+            Object.entries(balances).forEach(([symbol, amount]) => {
+                if (amount > 0) {
+                    // Safer 'free' extraction from Exchange
+                    let exchangeFree = amount;
+                    if (balanceData[symbol]) {
+                        if (balanceData[symbol].free !== undefined) exchangeFree = balanceData[symbol].free;
+                        else if (balanceData[symbol].used !== undefined) exchangeFree = amount - balanceData[symbol].used;
+                    } else if (freeBalances[symbol] !== undefined) {
+                        exchangeFree = freeBalances[symbol];
+                    }
+
+                    // Apply Reservation Logic
+                    // STRATEGY SPLIT:
+                    // 1. PAPER TRADING: 
+                    //    - If using simple simulator (no exchange), deduct Total.
+                    //    - If using Exchange Sandbox (OKX), treat as LIVE (Balance updates on exchange).
+                    // 2. LIVE TRADING: Exchange Balance reflects Locked orders. Deduct Idle.
+
+                    const alloc = reservedBalances[symbol] || { total: 0, idle: 0 };
+                    const totalReserved = alloc.total || 0;
+
+                    // DETECT GHOST ALLOCATIONS / DESYNC
+                    // If the Engine thinks we have MORE money reserved than exists in the account, 
+                    // it's a desync. We should ignore the allocation to prevent blocking the user.
+                    const isDesync = totalReserved > amount * 1.5; // Tolerance buffer
+
+                    // Select deduction amount
+                    // If OKX/Binance etc (Real API), we trust the Exchange's "Used" field -> Deduct only internal Idle
+                    // Unless it's a Desync, then we ignore internal allocs.
+                    let deductionAmount = 0;
+
+                    if (isDesync) {
+                        console.warn(`[Portfolio] Desync detected for ${symbol}. Engine: ${totalReserved}, Exch: ${amount}. Ignoring allocation.`);
+                        deductionAmount = 0;
+                    } else {
+                        // For OKX Paper (Sandbox), we acts like Live (Deduct Idle). 
+                        // Only strictly virtual paper needs Total deduction.
+                        // Assuming we are mostly using OKX/Binance here:
+                        deductionAmount = (mode === 'paper' && !exchangeData.exchange_name.includes('okx')) ? (alloc.total || 0) : (alloc.idle || 0);
+                    }
+
+                    let effectiveFree = exchangeFree - deductionAmount;
+
+                    // Fallback: If calculation says 0, but Exchange says we have Free funds,
+                    // and we suspect the remaining "Idle" is also stale/ghost:
+                    if (effectiveFree <= 0 && exchangeFree > 0) {
+                        // Heuristic: If we are blocked but have money, let the user trade.
+                        // The failure will happen at order placement if real collision occurs.
+                        console.log(`[Portfolio] ${symbol} Overridden: Calc ${effectiveFree} -> Force ${exchangeFree}`);
+                        effectiveFree = exchangeFree;
+                    }
+
+                    // Sanity Check: If Total - AllocTotal < Effective, clamp it?
+                    // RealAvailable <= (Total - AllocTotal) is also a valid check for overall consistency.
+                    const theoreticalMax = amount - totalReserved;
+                    // If desync, ignore theoreticalMax check
+                    if (!isDesync) {
+                        // effectiveFree = Math.min(effectiveFree, theoreticalMax);
+                    }
+
+                    if (effectiveFree < 0) effectiveFree = 0;
+
+                    if (totalReserved > 0) {
+                        console.log(`[Portfolio] ${symbol} Logic (${mode}): ExFree=${exchangeFree} - Deduct=${deductionAmount} = ${effectiveFree}. (TotalRes=${totalReserved}, Desync=${isDesync})`);
+                    }
+
+                    assetsList.push({
+                        symbol,
+                        balance: amount,             // Total
+                        free: effectiveFree,         // Adjusted Available
+                        reserved: totalReserved,     // sending for debug if needed
+                        exchangeInstance: exchange   // Attach CCXT instance so fetchOHLCV works isolated for each key
+                    });
+                }
             });
 
-            // Check if exchange supports sandbox (for error message)
-            if (mode === 'paper' && !exchange.has['sandbox'] && exchangeId !== 'okx') {
-                return res.json({ totalValue: 0, assets: [], error: "This exchange does not support Testnet via API." });
-            }
-        }
+            // 3. Fetch Prices
+            try {
+                const symbolsToFetch = assetsList
+                    .filter(a => !['USDT', 'USDC', 'BUSD', 'DAI'].includes(a.symbol.toUpperCase()))
+                    .map(a => `${a.symbol}/USDT`);
 
-        // 2. Fetch Real Balance
-        let balanceData = {};
-        try {
-            balanceData = await exchange.fetchBalance();
-        } catch (e) {
-            console.error(`CCXT Balance Error (${mode}):`, e.message);
-            return res.json({ totalValue: 0, assets: [], error: "Failed to fetch balance from exchange." });
-        }
-
-        // 2a. Fetch Real-Time Allocations from Trading Engine
-        // This includes Locked Orders + Internal Bot Reserves
-        let reservedBalances = {};
-        try {
-            const engineUrl = process.env.TRADING_ENGINE_URL || "http://127.0.0.1:8000";
-            console.log(`[Portfolio] Fetching Allocations... URL: ${engineUrl} Mode: ${mode}`);
-
-            const allocRes = await axios.get(`${engineUrl}/allocations`, { params: { mode } });
-            reservedBalances = allocRes.data || {};
-            console.log(`[Portfolio] Engine Allocations Received:`, reservedBalances);
-        } catch (e) {
-            console.error("[Portfolio] Failed to fetch engine allocations:", e.message);
-            if (e.response) {
-                console.error("   Status:", e.response.status);
-                console.error("   Data:", e.response.data);
-            }
-        }
-
-        const assetsList = [];
-        const balances = balanceData.total || {};
-        const freeBalances = balanceData.free || {};
-
-        Object.entries(balances).forEach(([symbol, amount]) => {
-            if (amount > 0) {
-                // Safer 'free' extraction from Exchange
-                let exchangeFree = amount;
-                if (balanceData[symbol]) {
-                    if (balanceData[symbol].free !== undefined) exchangeFree = balanceData[symbol].free;
-                    else if (balanceData[symbol].used !== undefined) exchangeFree = amount - balanceData[symbol].used;
-                } else if (freeBalances[symbol] !== undefined) {
-                    exchangeFree = freeBalances[symbol];
+                if (symbolsToFetch.length > 0) {
+                    const tickers = await exchange.fetchTickers(symbolsToFetch);
+                    Object.assign(allTickersMap, tickers);
                 }
+            } catch (e) { console.error("Ticker Error:", e.message); }
 
-                // Apply Reservation Logic
-                // STRATEGY SPLIT:
-                // 1. PAPER TRADING: 
-                //    - If using simple simulator (no exchange), deduct Total.
-                //    - If using Exchange Sandbox (OKX), treat as LIVE (Balance updates on exchange).
-                // 2. LIVE TRADING: Exchange Balance reflects Locked orders. Deduct Idle.
+            allAssetsList.push(...assetsList);
 
-                const alloc = reservedBalances[symbol] || { total: 0, idle: 0 };
-                const totalReserved = alloc.total || 0;
+        })); // End of Promise.all mapping keys
 
-                // DETECT GHOST ALLOCATIONS / DESYNC
-                // If the Engine thinks we have MORE money reserved than exists in the account, 
-                // it's a desync. We should ignore the allocation to prevent blocking the user.
-                const isDesync = totalReserved > amount * 1.5; // Tolerance buffer
-
-                // Select deduction amount
-                // If OKX/Binance etc (Real API), we trust the Exchange's "Used" field -> Deduct only internal Idle
-                // Unless it's a Desync, then we ignore internal allocs.
-                let deductionAmount = 0;
-
-                if (isDesync) {
-                    console.warn(`[Portfolio] Desync detected for ${symbol}. Engine: ${totalReserved}, Exch: ${amount}. Ignoring allocation.`);
-                    deductionAmount = 0;
-                } else {
-                    // For OKX Paper (Sandbox), we acts like Live (Deduct Idle). 
-                    // Only strictly virtual paper needs Total deduction.
-                    // Assuming we are mostly using OKX/Binance here:
-                    deductionAmount = (mode === 'paper' && !exchangeData.exchange_name.includes('okx')) ? (alloc.total || 0) : (alloc.idle || 0);
-                }
-
-                let effectiveFree = exchangeFree - deductionAmount;
-
-                // Fallback: If calculation says 0, but Exchange says we have Free funds,
-                // and we suspect the remaining "Idle" is also stale/ghost:
-                if (effectiveFree <= 0 && exchangeFree > 0) {
-                    // Heuristic: If we are blocked but have money, let the user trade.
-                    // The failure will happen at order placement if real collision occurs.
-                    console.log(`[Portfolio] ${symbol} Overridden: Calc ${effectiveFree} -> Force ${exchangeFree}`);
-                    effectiveFree = exchangeFree;
-                }
-
-                // Sanity Check: If Total - AllocTotal < Effective, clamp it?
-                // RealAvailable <= (Total - AllocTotal) is also a valid check for overall consistency.
-                const theoreticalMax = amount - totalReserved;
-                // If desync, ignore theoreticalMax check
-                if (!isDesync) {
-                    // effectiveFree = Math.min(effectiveFree, theoreticalMax);
-                }
-
-                if (effectiveFree < 0) effectiveFree = 0;
-
-                if (totalReserved > 0) {
-                    console.log(`[Portfolio] ${symbol} Logic (${mode}): ExFree=${exchangeFree} - Deduct=${deductionAmount} = ${effectiveFree}. (TotalRes=${totalReserved}, Desync=${isDesync})`);
-                }
-
-                assetsList.push({
-                    symbol,
-                    balance: amount, // Total
-                    free: effectiveFree, // Adjusted Available
-                    reserved: totalReserved // sending for debug if needed
-                });
+        // Sum identical symbols together from allAssetsList (e.g., USDT matches from multiple exchanges)
+        let mergedAssetsMap = {};
+        allAssetsList.forEach(asset => {
+            if (!mergedAssetsMap[asset.symbol]) {
+                mergedAssetsMap[asset.symbol] = { ...asset };
+            } else {
+                mergedAssetsMap[asset.symbol].balance += asset.balance;
+                mergedAssetsMap[asset.symbol].free += asset.free;
+                mergedAssetsMap[asset.symbol].reserved += asset.reserved;
             }
         });
 
-        // 3. Fetch Prices
-        let tickers = {};
-        try {
-            const symbolsToFetch = assetsList
-                .filter(a => !['USDT', 'USDC', 'BUSD', 'DAI'].includes(a.symbol.toUpperCase()))
-                .map(a => `${a.symbol}/USDT`);
-
-            if (symbolsToFetch.length > 0) {
-                tickers = await exchange.fetchTickers(symbolsToFetch);
-            }
-        } catch (e) { console.error("Ticker Error:", e.message); }
+        const finalMergedAssetList = Object.values(mergedAssetsMap);
 
         let totalValue = 0;
         let totalPreviousValue = 0;
 
-        const enrichedAssets = assetsList.map(asset => {
+        const enrichedAssets = finalMergedAssetList.map(asset => {
             let price = 0;
             let change24h = 0;
             const sym = asset.symbol.toUpperCase();
@@ -1361,9 +1437,9 @@ const getPortfolio = async (req, res) => {
                 price = 1.0;
             } else {
                 const pair = `${asset.symbol}/USDT`;
-                if (tickers[pair]) {
-                    price = tickers[pair].last;
-                    change24h = tickers[pair].percentage;
+                if (allTickersMap[pair]) {
+                    price = allTickersMap[pair].last;
+                    change24h = allTickersMap[pair].percentage;
                 }
             }
 
@@ -1409,13 +1485,15 @@ const getPortfolio = async (req, res) => {
 
                 // Fetch last 24 1h candles
                 // Limit 24
-                const ohlcv = await exchange.fetchOHLCV(pair, '1h', undefined, 24);
+                const ohlcv = await asset.exchangeInstance.fetchOHLCV(pair, '1h', undefined, 24);
                 // Map to close price (index 4)
                 asset.history = ohlcv.map(c => c[4]);
             } catch (e) {
                 // If pair doesn't exist or error, empty history
                 asset.history = [];
                 // console.log(`Failed to fetch history for ${asset.symbol}: ${e.message}`);
+            } finally {
+                delete asset.exchangeInstance; // prevent sending whole object to client UI
             }
         }));
 
@@ -1427,31 +1505,8 @@ const getPortfolio = async (req, res) => {
         // 4. Get History (Real Only)
         let historyData = [];
         try {
-            let historyQuery;
-            if (mode === 'live') {
-                historyQuery = await pool.query(
-                    `SELECT total_value, recorded_at FROM portfolio_snapshots 
-                     WHERE user_id = $1 AND mode = 'live'
-                     ORDER BY recorded_at DESC 
-                     LIMIT 24`,
-                    [req.user.id]
-                );
-            } else {
-                historyQuery = await pool.query(
-                    `SELECT total_value, recorded_at FROM portfolio_snapshots_paper 
-                     WHERE user_id = $1 
-                     ORDER BY recorded_at DESC 
-                     LIMIT 24`,
-                    [req.user.id]
-                );
-            }
-
-            if (historyQuery.rows.length > 0) {
-                historyData = historyQuery.rows.map(r => ({
-                    value: parseFloat(r.total_value),
-                    name: r.recorded_at
-                })).reverse();
-            }
+            const histResults = await fetchHistoryData();
+            historyData = histResults.historyData;
         } catch (e) {
             console.error("History DB Error:", e);
         }
@@ -1485,17 +1540,23 @@ const getPortfolio = async (req, res) => {
     }
 };
 const getDailyStats = async (req, res) => {
-    const { mode = 'live' } = req.query;
+    const { mode = 'live', exchange = 'ALL' } = req.query;
     try {
         const botsQuery = await pool.query(`
-            SELECT b.bot_id, b.config, b.created_at
+            SELECT b.bot_id, b.config, b.created_at, ue.exchange_name
             FROM bots b
+            LEFT JOIN user_exchanges ue ON b.exchange_connection_id = ue.exchange_id
             WHERE b.user_id = $1 AND b.bot_type != 'SKIPPED'
         `, [req.user.id]);
 
         const filteredBots = botsQuery.rows.filter(bot => {
             const cfg = typeof bot.config === 'string' ? JSON.parse(bot.config || '{}') : bot.config;
-            return (cfg.mode || 'live') === mode;
+            let matchExchange = true;
+            if (exchange !== 'ALL') {
+                const exName = bot.exchange_name ? bot.exchange_name.toUpperCase().replace('_PAPER', '') : 'UNKNOWN';
+                matchExchange = exName === exchange.toUpperCase();
+            }
+            return (cfg.mode || 'live') === mode && matchExchange;
         });
 
         let totalBotProfit = 0;

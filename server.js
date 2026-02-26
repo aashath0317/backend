@@ -229,8 +229,8 @@ cron.schedule('0 * * * *', async () => {
                 if (totalEquity > 0) {
                     const tableName = mode === 'live' ? 'portfolio_snapshots_live' : 'portfolio_snapshots_paper';
                     await pool.query(
-                        `INSERT INTO ${tableName} (user_id, total_value, recorded_at) VALUES ($1, $2, NOW())`,
-                        [record.user_id, totalEquity]
+                        `INSERT INTO ${tableName} (user_id, total_value, recorded_at, exchange_name) VALUES ($1, $2, NOW(), $3)`,
+                        [record.user_id, totalEquity, record.exchange_name]
                     );
 
                     console.log(`✅ [${mode.toUpperCase()}] Snapshot saved for User ${record.user_id}. Equity: $${totalEquity.toFixed(2)}`);
