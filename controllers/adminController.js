@@ -455,6 +455,20 @@ const getBotDetails = async (req, res) => {
             sparkline = sparkRes.rows.reverse();
         } catch (e) { /* ignore */ }
 
+        // 7. Fetch Known Balances (Balance Audit)
+        let known_balances = [];
+        try {
+            const balancesQuery = await pool.query(`
+                SELECT asset, known_free_balance, known_locked_balance, last_sync_status, last_updated_at
+                FROM known_balances
+                WHERE bot_id = $1
+                ORDER BY asset ASC
+            `, [id]);
+            known_balances = balancesQuery.rows;
+        } catch (e) {
+            console.error("Failed to fetch known balances from DB:", e.message);
+        }
+
         res.json({
             ...bot,
             holdings,
@@ -463,6 +477,7 @@ const getBotDetails = async (req, res) => {
             grid_orders: raw_grid_orders,
             additional_stats,
             sparkline,
+            known_balances,
             // Flag to UI that this data comes from live engine
             live_data_available: true
         });

@@ -60,6 +60,7 @@ const blogRoutes = require('./routes/blogRoutes');
 const partnerRoutes = require('./routes/partnerRoutes');
 // [NEW] Mock Exchange Route
 const mockExchangeRoutes = require('./routes/mockExchangeRoutes');
+const historicalDataRoutes = require('./routes/historicalDataRoutes');
 const waitlistRoutes = require('./routes/waitlistRoutes'); // [NEW] Waitlist
 const sendEmail = require('./utils/sendEmail');
 const {
@@ -87,6 +88,7 @@ app.use('/api/partner', partnerRoutes);
 
 // [NEW] Mount Mock Exchange (Simulated Binance API)
 app.use('/mock', mockExchangeRoutes);
+app.use('/api/historical', historicalDataRoutes);
 app.use('/api/waitlist', waitlistRoutes); // [NEW]
 
 // --- TEST EMAIL ROUTES (DEV ONLY) ---
@@ -243,8 +245,19 @@ cron.schedule('0 * * * *', async () => {
     }
 });
 
-// Cleanup Task Removed (Data retained for historical analysis)
-
+// --- DATABASE CLEANUP TASK (Cron Job) ---
+// Runs once a day at midnight to remove snapshots older than 6 months (bot) or 7 days (portfolio)
+cron.schedule('0 0 * * *', async () => {
+    console.log(`[${new Date().toISOString()}] 🧹 Running daily snapshot cleanup...`);
+    try {
+        const res1 = await pool.query(`DELETE FROM bot_snapshots WHERE recorded_at < NOW() - INTERVAL '6 months'`);
+        const res2 = await pool.query(`DELETE FROM portfolio_snapshots_live WHERE recorded_at < NOW() - INTERVAL '7 days'`);
+        const res3 = await pool.query(`DELETE FROM portfolio_snapshots_paper WHERE recorded_at < NOW() - INTERVAL '7 days'`);
+        console.log(`✅ Cleanup complete. Deleted ${res1.rowCount} bot (older than 6mo), ${res2.rowCount} live port, ${res3.rowCount} paper port (older than 7d).`);
+    } catch (err) {
+        console.error('❌ Cleanup Cron Error:', err.message);
+    }
+});
 // --- START SERVER WITH HEALTH CHECK ---
 const PORT = process.env.PORT || 5000;
 const { WebSocketServer } = require('ws'); // [NEW]

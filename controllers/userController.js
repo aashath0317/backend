@@ -761,7 +761,7 @@ const getUserBots = async (req, res) => {
                     `SELECT total_profit FROM bot_snapshots 
                          WHERE bot_id = $1 
                          ORDER BY recorded_at DESC 
-                         LIMIT 25`,
+                         LIMIT 168`,
                     [bot.bot_id]
                 );
                 // Store as [oldest, ..., newest]
@@ -822,95 +822,50 @@ const getDashboard = async (req, res) => {
             totalBotProfit += currentCmlProfit;
             activeInvestment += parseFloat(config.strategy?.investment || 0);
 
-            // Fetch snapshot ~24h ago to calc change
-            try {
-                const snapshotRes = await pool.query(
-                    `SELECT total_profit FROM bot_snapshots 
-                     WHERE bot_id = $1 
-                       AND recorded_at >= NOW() - INTERVAL '24 hours'
-                     ORDER BY recorded_at ASC 
-                     LIMIT 1`,
-                    [bot.bot_id]
-                );
+            // Fetch snapshot ~{timeframe} ago to calc change
+            const tfParam = (req.query.timeframe || '24h').toLowerCase();
+            let intervalStr = '24 hours';
+            if (tfParam === '7d') intervalStr = '7 days';
+            else if (tfParam === '30d') intervalStr = '30 days';
+            else if (tfParam === 'all') intervalStr = '100 years'; // Effectively all time
 
-                let profit24hAgo = 0;
-                if (snapshotRes.rows.length > 0) {
-                    profit24hAgo = parseFloat(snapshotRes.rows[0].total_profit);
-                } else {
-                    // If no snapshot in last 24h, check if bot is newer than 24h
-                    const botCreation = new Date(bot.created_at);
-                    if (botCreation >= new Date(Date.now() - 24 * 60 * 60 * 1000)) {
-                        profit24hAgo = 0; // Created today, so start profit was 0
-                    } else {
-                        // Created long ago but no snapshot in 24h? 
-                        // It means no trade happened, or engine offline. 
-                        // Assume profit didn't change (use current), OR assume 0 change.
-                        // Ideally we find the *latest* snapshot BEFORE 24h.
-                        // For simplicity, let's assume if no record in last 24h, we look for ONE record BEFORE 24h.
-                        const olderSnapshot = await pool.query(
-                            `SELECT total_profit FROM bot_snapshots 
-                              WHERE bot_id = $1 AND recorded_at < NOW() - INTERVAL '24 hours'
-                              ORDER BY recorded_at DESC LIMIT 1`,
-                            [bot.bot_id]
-                        );
-                        if (olderSnapshot.rows.length > 0) {
-                            profit24hAgo = parseFloat(olderSnapshot.rows[0].total_profit);
-                        } else {
-                            // No snapshots ever?
-                            profit24hAgo = 0;
-                        }
-                        // Actually if we assume no activity means no change, 
-                        // then todayProfit (delta) should be 0. 
-                        // If we set profit24hAgo = currentCmlProfit, delta is 0.
-                        // Let's refine:
-                        if (snapshotRes.rows.length === 0 && olderSnapshot.rows.length > 0) {
-                            // No activity in last 24h, profit24hAgo is the last known profit
-                            profit24hAgo = parseFloat(olderSnapshot.rows[0].total_profit);
-                        }
+            try {
+                let initialProfit = 0;
+                if (tfParam !== 'all') {
+                    const olderSnapshot = await pool.query(
+                        `SELECT total_profit FROM bot_snapshots 
+                         WHERE bot_id = $1 AND recorded_at <= NOW() - INTERVAL '${intervalStr}'
+                         ORDER BY recorded_at DESC LIMIT 1`,
+                        [bot.bot_id]
+                    );
+                    if (olderSnapshot.rows.length > 0) {
+                        initialProfit = parseFloat(olderSnapshot.rows[0].total_profit);
                     }
                 }
 
-                // If profit24hAgo > current (rare, loss?), result is negative.
-                todayProfit += (currentCmlProfit - profit24hAgo);
+                todayProfit += (currentCmlProfit - initialProfit);
 
-                // Fetch Sparkline (Optimization: Re-use query? No, limit and order usage differ slightly)
+                // Fetch Sparkline
                 const sparkRes = await pool.query(
                     `SELECT total_profit FROM bot_snapshots 
                      WHERE bot_id = $1 
                      ORDER BY recorded_at DESC 
-                     LIMIT 25`,
+                     LIMIT 168`,
                     [bot.bot_id]
                 );
                 bot.sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit)).reverse();
-
             } catch (e) {
                 bot.sparkline = [];
             }
         }));
 
         // 3. FETCH CHART DATA (Grid Profit History)
-        // Rules:
-        // 1h -> Last 30 hours
-        // 3h -> Last 90 hours
-        // 1d -> Last 30 days
-        // 1w -> Last 30 weeks
-        // 1m -> Last 30 months
+        const tfParam = (req.query.timeframe || '24h').toLowerCase();
+        let chartIntervalStr = '24 hours';
+        if (tfParam === '7d') chartIntervalStr = '7 days';
+        else if (tfParam === '30d') chartIntervalStr = '30 days';
+        else if (tfParam === 'all') chartIntervalStr = '100 years';
 
-        // Map timeframe to SQL interval
-        const timeframeMap = {
-            '1h': { interval: "30 hours", step: 1 },         // Every 1 hour (as is)
-            '3h': { interval: "90 hours", step: 3 },         // Every 3rd hour
-            '1d': { interval: "30 days", step: 24 },         // Every 24th hour
-            '1w': { interval: "30 weeks", step: 168 },       // Every 168th hour
-            '1m': { interval: "30 months", step: 720 },      // Approx 720 hours (30 days)
-        };
-
-        const tfConfig = timeframeMap[timeframe] || timeframeMap['1d'];
-
-        // Complex Query:
-        // 1. Join bot_snapshots with bots to filter by user and mode.
-        // 2. Group by rounded timestamp (hour) to sum profits across all bots.
-        // 3. Filter by time range.
         const profitHistoryQuery = await pool.query(`
             SELECT 
                 date_trunc('hour', bs.recorded_at) as snapshot_time,
@@ -919,47 +874,89 @@ const getDashboard = async (req, res) => {
             JOIN bots b ON bs.bot_id = b.bot_id
             WHERE b.user_id = $1 
               AND (b.config::json->>'mode')::text = $2
-              AND bs.recorded_at > NOW() - $3::interval
+              AND bs.recorded_at > NOW() - INTERVAL '${chartIntervalStr}'
             GROUP BY snapshot_time
             ORDER BY snapshot_time ASC
-        `, [req.user.id, mode, tfConfig.interval]);
+        `, [req.user.id, mode]);
 
-        // Downsampling in JS (Simpler than SQL modulo on timestamps)
         const rawData = profitHistoryQuery.rows;
         const chartData = [];
 
-        // If data is empty, maybe send a single point 0? or empty array
+        // Calculate initial total profit across all bots to normalize the chart
+        let initialTotalProfit = 0;
+        if (tfParam !== 'all') {
+            const initialProfitQuery = await pool.query(`
+                SELECT SUM(initial_value) as total_initial
+                FROM (
+                    SELECT DISTINCT ON (bs.bot_id) bs.total_profit as initial_value
+                    FROM bot_snapshots bs
+                    JOIN bots b ON bs.bot_id = b.bot_id
+                    WHERE b.user_id = $1 
+                      AND (b.config::json->>'mode')::text = $2
+                      AND bs.recorded_at <= NOW() - INTERVAL '${chartIntervalStr}'
+                    ORDER BY bs.bot_id, bs.recorded_at DESC
+                ) sub
+            `, [req.user.id, mode]);
+            initialTotalProfit = parseFloat(initialProfitQuery.rows[0]?.total_initial || 0);
+        }
+
+        // Generate normalized chart data (relative profit)
         if (rawData.length > 0) {
-            // We iterate and pick every Nth item
-            // Using a simple loop
-            for (let i = 0; i < rawData.length; i += tfConfig.step) {
-                // Determine label format based on timeframe
-                const d = new Date(rawData[i].snapshot_time);
-                let label = "";
-                if (timeframe === '1h' || timeframe === '3h') {
-                    label = d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-                } else {
-                    label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-                }
+            // Ensure the chart starts from 0 at the beginning of the timeframe
+            let msAgo = 24 * 3600 * 1000;
+            if (tfParam === '7d') msAgo = 7 * 24 * 3600 * 1000;
+            else if (tfParam === '30d') msAgo = 30 * 24 * 3600 * 1000;
+            else if (tfParam === 'all') msAgo = 365 * 24 * 3600 * 1000;
+
+            const startD = new Date(Date.now() - msAgo);
+            chartData.push({
+                date: tfParam === '24h' ? startD.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : startD.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+                value: 0
+            });
+
+            for (let i = 0; i < rawData.length; i++) {
+                const dateObj = new Date(rawData[i].snapshot_time);
+                const label = (tfParam === '24h')
+                    ? dateObj.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
+                    : dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+                let relativeValue = parseFloat(rawData[i].value) - initialTotalProfit;
+                if (relativeValue < 0 && tfParam !== 'all') relativeValue = 0;
 
                 chartData.push({
                     date: label,
-                    value: parseFloat(rawData[i].value)
+                    value: relativeValue
                 });
             }
+        } else {
+            // If no data, still push a flat 0 line
+            let msAgo = tfParam === '24h' ? 24 * 3600 * 1000 : 7 * 24 * 3600 * 1000;
+            const startD = new Date(Date.now() - msAgo);
+            chartData.push({ date: startD.toLocaleDateString(), value: 0 });
+            chartData.push({ date: new Date().toLocaleDateString(), value: 0 });
         }
 
-        // Ensure we don't exceed 31 points (as requested "remove old snapshot of 1st one")
-        // though logic above roughly yields 30.
-        const finalChartData = chartData.slice(-31);
+        // Downsample chart data to prevent massive arrays (max ~200 points)
+        let finalChartData = chartData;
+        if (chartData.length > 200) {
+            const step = Math.ceil(chartData.length / 168); // Downsample back to roughly 168 points for ALL/30D
+            finalChartData = chartData.filter((_, index) => index % step === 0 || index === chartData.length - 1);
+        }
 
         // 4. Calculate Portfolio Stats (Assets Value & 30d PnL)
         // This comes from portfolio_snapshots (Equity) for history, and Live CCXT for current
-        const tableName = mode === 'live' ? 'portfolio_snapshots_live' : 'portfolio_snapshots_paper';
-        const portfolioHistoryQuery = await pool.query(
-            `SELECT total_value, recorded_at FROM ${tableName} WHERE user_id = $1 ORDER BY recorded_at ASC`,
-            [req.user.id]
-        );
+        let portfolioHistoryQuery;
+        if (mode === 'live') {
+            portfolioHistoryQuery = await pool.query(
+                `SELECT total_value, recorded_at FROM portfolio_snapshots WHERE user_id = $1 AND mode = 'live' ORDER BY recorded_at ASC`,
+                [req.user.id]
+            );
+        } else {
+            portfolioHistoryQuery = await pool.query(
+                `SELECT total_value, recorded_at FROM portfolio_snapshots_paper WHERE user_id = $1 ORDER BY recorded_at ASC`,
+                [req.user.id]
+            );
+        }
         const portfolioHistory = portfolioHistoryQuery.rows;
 
         // Default to Snapshot or Investment
@@ -1111,13 +1108,46 @@ const getPortfolio = async (req, res) => {
 
         const keysQuery = await pool.query(query, [req.user.id]);
 
-        // FORCE ERROR IF NO KEYS (No simulated data allowed)
+        // FORCE ERROR IF NO KEYS (No simulated data allowed for live assets, but return history)
         if (keysQuery.rows.length === 0) {
+            let historyData = [];
+            let currentTotal = 0;
+            try {
+                let historyQuery;
+                if (mode === 'live') {
+                    historyQuery = await pool.query(
+                        `SELECT total_value, recorded_at FROM portfolio_snapshots 
+                         WHERE user_id = $1 AND mode = 'live'
+                         ORDER BY recorded_at DESC 
+                         LIMIT 24`,
+                        [req.user.id]
+                    );
+                } else {
+                    historyQuery = await pool.query(
+                        `SELECT total_value, recorded_at FROM portfolio_snapshots_paper 
+                         WHERE user_id = $1 
+                         ORDER BY recorded_at DESC 
+                         LIMIT 24`,
+                        [req.user.id]
+                    );
+                }
+
+                if (historyQuery.rows.length > 0) {
+                    historyData = historyQuery.rows.map(r => ({
+                        value: parseFloat(r.total_value),
+                        name: r.recorded_at
+                    })).reverse();
+                    currentTotal = parseFloat(historyQuery.rows[0].total_value);
+                }
+            } catch (e) {
+                console.error("Portfolio History Error (No Keys):", e);
+            }
+
             return res.json({
-                totalValue: 0,
+                totalValue: currentTotal,
                 changePercent: 0,
                 assets: [],
-                history: [],
+                history: historyData,
                 error: `No ${mode} API connected. Please connect keys.`
             });
         }
@@ -1397,21 +1427,48 @@ const getPortfolio = async (req, res) => {
         // 4. Get History (Real Only)
         let historyData = [];
         try {
-            const tableName = mode === 'live' ? 'portfolio_snapshots_live' : 'portfolio_snapshots_paper';
-            const historyQuery = await pool.query(
-                `SELECT total_value FROM ${tableName} 
-                 WHERE user_id = $1 
-                 ORDER BY recorded_at DESC 
-                 LIMIT 24`,
-                [req.user.id]
-            );
-            if (historyQuery.rows.length > 0) {
-                historyData = historyQuery.rows.map(r => parseFloat(r.total_value)).reverse();
+            let historyQuery;
+            if (mode === 'live') {
+                historyQuery = await pool.query(
+                    `SELECT total_value, recorded_at FROM portfolio_snapshots 
+                     WHERE user_id = $1 AND mode = 'live'
+                     ORDER BY recorded_at DESC 
+                     LIMIT 24`,
+                    [req.user.id]
+                );
+            } else {
+                historyQuery = await pool.query(
+                    `SELECT total_value, recorded_at FROM portfolio_snapshots_paper 
+                     WHERE user_id = $1 
+                     ORDER BY recorded_at DESC 
+                     LIMIT 24`,
+                    [req.user.id]
+                );
             }
-        } catch (e) { }
 
-        if (totalValue > 0) historyData.push(totalValue);
-        if (historyData.length < 2) historyData = [totalValue, totalValue];
+            if (historyQuery.rows.length > 0) {
+                historyData = historyQuery.rows.map(r => ({
+                    value: parseFloat(r.total_value),
+                    name: r.recorded_at
+                })).reverse();
+            }
+        } catch (e) {
+            console.error("History DB Error:", e);
+        }
+
+        if (totalValue > 0) {
+            historyData.push({
+                value: totalValue,
+                name: new Date().toISOString()
+            });
+        }
+
+        if (historyData.length < 2) {
+            historyData = [
+                { value: totalValue, name: new Date(Date.now() - 3600000).toISOString() },
+                { value: totalValue, name: new Date().toISOString() }
+            ];
+        }
 
         res.json({
             totalValue,
