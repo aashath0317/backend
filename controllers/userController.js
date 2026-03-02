@@ -2,6 +2,11 @@
 const pool = require('../db');
 const axios = require('axios');
 const ccxt = require('ccxt');
+const sharp = require('sharp');
+const path = require('path');
+const fs = require('fs');
+const speakeasy = require('speakeasy');
+const QRCode = require('qrcode');
 const { encrypt, decrypt } = require('../utils/encryption');
 const { getPublicExchange, getAuthenticatedExchange, invalidateUserExchange } = require('../utils/exchangeCache');
 
@@ -26,6 +31,15 @@ const getMe = async (req, res) => {
         const liveExQuery = await pool.query("SELECT 1 FROM user_exchanges WHERE user_id = $1 AND exchange_name NOT LIKE '%_paper' LIMIT 1", [req.user.id]);
         const paperExQuery = await pool.query("SELECT 1 FROM user_exchanges WHERE user_id = $1 AND exchange_name LIKE '%_paper' LIMIT 1", [req.user.id]);
 
+        // Check session verification status
+        let sessionVerified = true;
+        if (req.user.sessionId) {
+            const sessionRes = await pool.query('SELECT is_verified FROM user_sessions WHERE id = $1', [req.user.sessionId]);
+            if (sessionRes.rows.length > 0) {
+                sessionVerified = sessionRes.rows[0].is_verified;
+            }
+        }
+
         res.json({
             user: user,
             // Logic: If profile_complete column exists and is true, then true.
@@ -37,7 +51,7 @@ const getMe = async (req, res) => {
             hasExchange: (liveExQuery.rows.length > 0 || paperExQuery.rows.length > 0),
             hasLiveExchange: liveExQuery.rows.length > 0,
             hasPaperExchange: paperExQuery.rows.length > 0,
-            is_verified: user.is_verified, // New field
+            is_verified: user.is_verified && sessionVerified, // Combined email and device verification
             language: user.language,
             timezone: user.timezone,
             avatar_url: user.avatar_url,
@@ -85,19 +99,42 @@ const updateProfile = async (req, res) => {
 };
 
 const uploadAvatar = async (req, res) => {
+    let filePath = null;
     try {
         if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
 
+        filePath = req.file.path;
+        const targetFilename = `${path.parse(req.file.filename).name}.webp`;
+        const targetPath = path.join(path.dirname(filePath), targetFilename);
+
+        // Process image with sharp: resize to 600x600 (cover) and convert to webp
+        await sharp(filePath)
+            .resize(600, 600, {
+                fit: 'cover',
+                position: 'center'
+            })
+            .webp({ quality: 80 })
+            .toFile(targetPath);
+
         // Construct URL
-        const avatarUrl = `${process.env.BACKEND_URL || 'http://localhost:5000'}/uploads/${req.file.filename}`;
+        const avatarUrl = `${process.env.BACKEND_URL || 'http://localhost:5000'}/uploads/${targetFilename}`;
 
         // Update DB
         await pool.query('UPDATE users SET avatar_url = $1 WHERE id = $2', [avatarUrl, req.user.id]);
 
-        res.json({ avatar_url: avatarUrl, message: 'Avatar uploaded successfully' });
+        res.json({ avatar_url: avatarUrl, message: 'Avatar updated successfully' });
     } catch (err) {
         console.error("Avatar Upload Error:", err.message);
-        res.status(500).send('Server Error');
+        res.status(500).json({ message: 'Error processing image: ' + err.message });
+    } finally {
+        // Cleanup: original uploaded file
+        if (filePath && fs.existsSync(filePath)) {
+            try {
+                fs.unlinkSync(filePath);
+            } catch (unlinkErr) {
+                console.error("Error deleting temp file:", unlinkErr.message);
+            }
+        }
     }
 };
 
@@ -2151,7 +2188,104 @@ const updateBotStatus = async (req, res) => {
     }
 };
 
+// ============================================================
+// Two-Factor Authentication (2FA) Management
+// ============================================================
 
+const generate2FA = async (req, res) => {
+    try {
+        const userRes = await pool.query('SELECT email FROM users WHERE id = $1', [req.user.id]);
+        if (userRes.rows.length === 0) return res.status(404).json({ message: 'User not found' });
+
+        const email = userRes.rows[0].email;
+
+        // Generate a secret
+        const secret = speakeasy.generateSecret({
+            name: `Fydblock (${email})`
+        });
+
+        // Generate QR code data URI
+        QRCode.toDataURL(secret.otpauth_url, async (err, data_url) => {
+            if (err) {
+                console.error("QR Generation Error:", err);
+                return res.status(500).json({ message: 'Error generating QR Code' });
+            }
+
+            // Save the secret temporarily or update DB (we'll save to DB, but keep enabled false until verified)
+            await pool.query('UPDATE users SET two_factor_secret = $1 WHERE id = $2', [secret.base32, req.user.id]);
+
+            res.json({
+                secret: secret.base32,
+                qr_code: data_url
+            });
+        });
+
+    } catch (err) {
+        console.error("Generate 2FA Error:", err.message);
+        res.status(500).json({ message: 'Server Error generating 2FA' });
+    }
+};
+
+const enable2FA = async (req, res) => {
+    const { token } = req.body;
+    try {
+        const userRes = await pool.query('SELECT two_factor_secret FROM users WHERE id = $1', [req.user.id]);
+        if (userRes.rows.length === 0) return res.status(404).json({ message: 'User not found' });
+
+        const secret = userRes.rows[0].two_factor_secret;
+        if (!secret) return res.status(400).json({ message: '2FA secret not found. Generate it first.' });
+
+        // Verify the token
+        const verified = speakeasy.totp.verify({
+            secret: secret,
+            encoding: 'base32',
+            token: token
+        });
+
+        if (verified) {
+            await pool.query('UPDATE users SET is_two_factor_enabled = TRUE WHERE id = $1', [req.user.id]);
+            return res.json({ success: true, message: 'Two-Factor Authentication enabled successfully.' });
+        } else {
+            return res.status(400).json({ success: false, message: 'Invalid 2FA token.' });
+        }
+
+    } catch (err) {
+        console.error("Enable 2FA Error:", err.message);
+        res.status(500).json({ message: 'Server Error enabling 2FA' });
+    }
+};
+
+const disable2FA = async (req, res) => {
+    const { token } = req.body;
+    try {
+        const userRes = await pool.query('SELECT two_factor_secret, is_two_factor_enabled FROM users WHERE id = $1', [req.user.id]);
+        if (userRes.rows.length === 0) return res.status(404).json({ message: 'User not found' });
+
+        const { two_factor_secret, is_two_factor_enabled } = userRes.rows[0];
+
+        if (!is_two_factor_enabled) {
+            return res.status(400).json({ message: '2FA is not enabled on this account.' });
+        }
+
+        // Verify token one last time to authorize disabling
+        const verified = speakeasy.totp.verify({
+            secret: two_factor_secret,
+            encoding: 'base32',
+            token: token
+        });
+
+        if (verified) {
+            await pool.query('UPDATE users SET is_two_factor_enabled = FALSE, two_factor_secret = NULL WHERE id = $1', [req.user.id]);
+            return res.json({ success: true, message: 'Two-Factor Authentication disabled successfully.' });
+        } else {
+            return res.status(400).json({ success: false, message: 'Invalid 2FA token. Cannot disable.' });
+        }
+
+    } catch (err) {
+        console.error("Disable 2FA Error:", err.message);
+        res.status(500).json({ message: 'Server Error disabling 2FA' });
+    }
+};
 
 module.exports = {
     getMe,
@@ -2184,5 +2318,8 @@ module.exports = {
     getMarketCoins,
     uploadAvatar,
     getActiveSessions,
-    revokeSession
+    revokeSession,
+    generate2FA,
+    enable2FA,
+    disable2FA
 };

@@ -55,40 +55,48 @@ const {
     getMarketCoins,
     uploadAvatar, // <--- NEW
     getActiveSessions, // <--- NEW
-    revokeSession // <--- NEW
+    revokeSession, // <--- NEW
+    generate2FA,
+    enable2FA,
+    disable2FA
 } = require('../controllers/userController');
 
-const { protect } = require('../middleware/authMiddleware');
+const { protect, protectVerified } = require('../middleware/authMiddleware');
 const { changePassword } = require('../controllers/authController');
 
 // --- User Profile Routes ---
 router.get('/me', protect, getMe);
-router.put('/profile', protect, updateProfile);
-router.post('/change-password', protect, changePassword);
-router.post('/profile/avatar', protect, upload.single('avatar'), uploadAvatar);
+router.put('/profile', protectVerified, updateProfile);
+router.post('/change-password', protectVerified, changePassword);
+router.post('/profile/avatar', protectVerified, upload.single('avatar'), uploadAvatar);
 router.get('/sessions', protect, getActiveSessions); // <--- NEW
 router.delete('/sessions/:id', protect, revokeSession); // <--- NEW
 
+// --- 2FA Management Routes ---
+router.get('/2fa/generate', protectVerified, generate2FA);
+router.post('/2fa/enable', protectVerified, enable2FA);
+router.post('/2fa/disable', protectVerified, disable2FA);
+
 // --- Exchange Management ---
-router.post('/exchange', protect, addExchange);
-router.delete('/exchange/:name', protect, deleteExchange); // <--- NEW: Disconnect
-router.get('/exchanges', protect, getUserExchanges); // <--- NEW Route
+router.post('/exchange', protectVerified, addExchange);
+router.delete('/exchange/:name', protectVerified, deleteExchange); // <--- NEW: Disconnect
+router.get('/exchanges', protectVerified, getUserExchanges); // <--- NEW Route
 router.get('/exchange/supported', getSupportedExchanges);
 router.get('/exchange/auth/:exchange', authExchange);
 router.get('/exchange/callback/:exchange', authExchangeCallback);
 
 // --- Bot Management ---
-router.get('/bots', protect, getUserBots);              // Get User's Active Bots
-router.get('/available-bots', protect, getAvailableBots); // Get System/Admin Bots
-router.post('/bot', protect, createBot);                // Create New Bot
-router.put('/bot/:id', protect, updateBot);             // Update/Configure Bot
-router.put('/bot/:id/toggle', protect, toggleBot);      // <--- NEW: Toggle Route
-router.delete('/bot/:id', protect, deleteBot);          // Delete Bot
+router.get('/bots', protectVerified, getUserBots);              // Get User's Active Bots
+router.get('/available-bots', protectVerified, getAvailableBots); // Get System/Admin Bots
+router.post('/bot', protectVerified, createBot);                // Create New Bot
+router.put('/bot/:id', protectVerified, updateBot);             // Update/Configure Bot
+router.put('/bot/:id/toggle', protectVerified, toggleBot);      // <--- NEW: Toggle Route
+router.delete('/bot/:id', protectVerified, deleteBot);          // Delete Bot
 
 // --- Dashboard & Portfolio ---
-router.get('/dashboard', protect, getDashboard);
-router.get('/daily-stats', protect, getDailyStats); // Mobile specific route
-router.get('/portfolio', protect, getPortfolio);
+router.get('/dashboard', protectVerified, getDashboard);
+router.get('/daily-stats', protectVerified, getDailyStats); // Mobile specific route
+router.get('/portfolio', protectVerified, getPortfolio);
 
 // --- Terminal / Live Market Data (Public) ---
 router.get('/market-data', getMarketData);
@@ -98,9 +106,9 @@ router.get('/market-coins', getMarketCoins); // <--- NEW Paginated Market Route
 router.get('/market-top-gainers', getTopGainers); // <--- NEW Public Route
 
 // --- Backtesting Routes ---
-router.get('/backtests', protect, getBacktests);
-router.post('/backtest/save', protect, saveBacktest);
-router.post('/backtest/run', protect, runBacktest); // Calls Python Backtester
+router.get('/backtests', protectVerified, getBacktests);
+router.post('/backtest/save', protectVerified, saveBacktest);
+router.post('/backtest/run', protectVerified, runBacktest); // Calls Python Backtester
 
 // --- Python Engine Integration (Webhooks) ---
 // These routes are NOT protected by 'protect' (JWT) because they are called by the Python script.

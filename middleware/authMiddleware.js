@@ -1,5 +1,6 @@
 // middleware/authMiddleware.js
 const jwt = require('jsonwebtoken');
+const pool = require('../db');
 
 const protect = (req, res, next) => {
     let token;
@@ -13,7 +14,7 @@ const protect = (req, res, next) => {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
             // Add user ID to request object
-            req.user = { id: decoded.id };
+            req.user = { id: decoded.id, sessionId: decoded.sessionId };
 
             next();
         } catch (error) {
@@ -27,11 +28,55 @@ const protect = (req, res, next) => {
     }
 };
 
+const protectVerified = async (req, res, next) => {
+    let token;
+
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+        try {
+            // Get token from header
+            token = req.headers.authorization.split(' ')[1];
+
+            // Verify token
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+            // Fetch user to check email verification status
+            const result = await pool.query('SELECT is_verified FROM users WHERE id = $1', [decoded.id]);
+
+            if (result.rows.length === 0) {
+                return res.status(401).json({ message: 'User not found' });
+            }
+
+            if (!result.rows[0].is_verified) {
+                return res.status(403).json({ message: 'Not authorized, email unverified', requires_device_verification: true });
+            }
+
+            // Fetch session to check device verification status, if sessionId is in token
+            if (decoded.sessionId) {
+                const sessionResult = await pool.query('SELECT is_verified FROM user_sessions WHERE id = $1', [decoded.sessionId]);
+                if (sessionResult.rows.length === 0 || !sessionResult.rows[0].is_verified) {
+                    return res.status(403).json({ message: 'Not authorized, device unverified', requires_device_verification: true });
+                }
+            }
+
+            // Add user ID and session to request object
+            req.user = { id: decoded.id, sessionId: decoded.sessionId };
+
+            next();
+        } catch (error) {
+            console.error(error);
+            return res.status(401).json({ message: 'Not authorized, token failed' });
+        }
+    }
+
+    if (!token) {
+        return res.status(401).json({ message: 'Not authorized, no token' });
+    }
+};
+
 const admin = async (req, res, next) => {
     if (req.user && req.user.id) {
         try {
             // We need to fetch the user to check the role because protect only sets req.user.id
-            const pool = require('../db');
             const result = await pool.query('SELECT role FROM users WHERE id = $1', [req.user.id]);
 
             if (result.rows.length > 0 && result.rows[0].role === 'admin') {
@@ -48,4 +93,4 @@ const admin = async (req, res, next) => {
     }
 };
 
-module.exports = { protect, admin };
+module.exports = { protect, protectVerified, admin };

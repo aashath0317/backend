@@ -17,6 +17,8 @@ CREATE TABLE users (
     timezone VARCHAR(50) DEFAULT 'UTC',
     avatar_url TEXT,
     preferences JSONB DEFAULT '{}',
+    two_factor_secret TEXT,
+    is_two_factor_enabled BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

@@ -3,7 +3,8 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const sendEmail = require('../utils/sendEmail');
-const { getWelcomeEmailHtml, getPasswordResetEmailHtml } = require('../utils/emailTemplates');
+const { getWelcomeEmailHtml, getPasswordResetEmailHtml, getNewLoginEmailHtml } = require('../utils/emailTemplates');
+const speakeasy = require('speakeasy'); // Added speakeasy import
 
 const { OAuth2Client } = require('google-auth-library');
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -33,7 +34,6 @@ const logSession = async (req, userId) => {
     try {
         const userAgent = req.headers['user-agent'] || 'Unknown';
         const ipAddress = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'Unknown';
-        const sessionId = crypto.randomBytes(16).toString('hex');
 
         // Simple UA Parsing
         let browser = 'Unknown';
@@ -51,16 +51,83 @@ const logSession = async (req, userId) => {
         else if (userAgent.includes('Android')) { os = 'Android'; deviceType = 'Mobile'; }
         else if (userAgent.includes('iPhone') || userAgent.includes('iPad')) { os = 'iOS'; deviceType = 'Mobile'; }
 
-        const sessionRes = await pool.query(
-            `INSERT INTO user_sessions (user_id, session_id, ip_address, user_agent, device_type, browser, os, last_active) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP) RETURNING id`,
-            [userId, sessionId, ipAddress, userAgent, deviceType, browser, os]
+        // Check for existing active session from the same device
+        const existingSessionRes = await pool.query(
+            `SELECT id, last_active, is_verified FROM user_sessions 
+             WHERE user_id = $1 AND browser = $2 AND os = $3 AND device_type = $4 AND is_active = true
+             ORDER BY last_active DESC LIMIT 1`,
+            [userId, browser, os, deviceType]
         );
-        return sessionRes.rows[0].id;
+
+        const now = new Date();
+        const sevenDaysAgo = new Date(now.getTime() - (7 * 24 * 60 * 60 * 1000));
+
+        if (existingSessionRes.rows.length > 0) {
+            const existingSession = existingSessionRes.rows[0];
+            const lastActiveDate = new Date(existingSession.last_active);
+
+            if (lastActiveDate > sevenDaysAgo) {
+                // Session is active and within 7 days -> Update last_active and avoid duplicate
+                await pool.query(
+                    `UPDATE user_sessions SET last_active = CURRENT_TIMESTAMP, ip_address = $1, user_agent = $2 WHERE id = $3`,
+                    [ipAddress, userAgent, existingSession.id]
+                );
+                return {
+                    sessionId: existingSession.id,
+                    isNewDevice: false,
+                    isVerified: existingSession.is_verified,
+                    device: `${os} - ${browser}`,
+                    ip: ipAddress
+                };
+            } else {
+                // Session is older than 7 days -> Expire it
+                await pool.query(
+                    `UPDATE user_sessions SET is_active = false WHERE id = $1`,
+                    [existingSession.id]
+                );
+            }
+        }
+
+        // Create a new session
+        const newSessionId = crypto.randomBytes(16).toString('hex');
+        const sessionRes = await pool.query(
+            `INSERT INTO user_sessions (user_id, session_id, ip_address, user_agent, device_type, browser, os, last_active, is_verified) 
+             VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, false) RETURNING id`,
+            [userId, newSessionId, ipAddress, userAgent, deviceType, browser, os]
+        );
+
+        return {
+            sessionId: sessionRes.rows[0].id,
+            isNewDevice: true,
+            isVerified: false,
+            device: `${os} - ${browser}`,
+            ip: ipAddress
+        };
+
     } catch (err) {
         console.error("Session Log Error:", err.message);
-        return null;
+        return { sessionId: null, isNewDevice: false, device: 'Unknown', ip: 'Unknown' };
     }
+};
+
+// Helper to send verification email
+const sendVerificationEmail = async (email, code, name = 'Trader') => {
+    const welcomeHtml = getWelcomeEmailHtml(name, code);
+    await sendEmail({
+        email: email,
+        subject: 'Verify your Fydblock Email',
+        message: welcomeHtml
+    });
+};
+
+// Helper to send device verification email
+const sendDeviceVerificationEmail = async (email, code, sessionInfo, name = 'Trader') => {
+    const welcomeHtml = getWelcomeEmailHtml(name, code); // Reusing welcome template for code
+    await sendEmail({
+        email: email,
+        subject: 'New Device Verification - Fydblock',
+        message: welcomeHtml
+    });
 };
 
 // 1. REGISTER USER
@@ -113,9 +180,6 @@ const register = async (req, res) => {
             [email, hashedPassword, slug, `${first_name || ''} ${last_name || ''}`.trim(), referredBy]
         );
 
-        // Generate Token
-        const token = jwt.sign({ id: newUser.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '1h' });
-
         // Generate Verification Code (6 Digits)
         const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
 
@@ -125,25 +189,22 @@ const register = async (req, res) => {
         // Send Welcome / Verification Email (Async - don't block response)
         try {
             const name = first_name || 'Trader';
-            const welcomeHtml = getWelcomeEmailHtml(name, verificationCode);
             console.log(`[Register] Sending verification email to ${email}`);
-
-            await sendEmail({
-                email: email,
-                subject: 'Verify your Fydblock Email',
-                message: welcomeHtml
-            });
+            await sendVerificationEmail(email, verificationCode, name);
 
         } catch (emailErr) {
             console.error('[Register] Failed to send verification email:', emailErr.message);
         }
 
-        // Log session
-        const sessionDbId = await logSession(req, newUser.rows[0].id);
+        // Log session using the existing req so we can track origin
+        const sessionInfo = await logSession(req, newUser.rows[0].id);
+
+        // Generate Token WITH sessionId included
+        const token = jwt.sign({ id: newUser.rows[0].id, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
 
         res.json({
             token,
-            sessionId: sessionDbId,
+            sessionId: sessionInfo.sessionId,
             user: {
                 id: newUser.rows[0].id,
                 email: newUser.rows[0].email,
@@ -175,11 +236,23 @@ const login = async (req, res) => {
             return res.status(400).json({ message: 'Invalid Credentials' });
         }
 
-        // Generate Token
-        const token = jwt.sign({ id: user.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '1h' });
+        // Check if 2FA is enabled
+        const is2FAEnabled = user.rows[0].is_two_factor_enabled;
+
+        // If 2FA is enabled, issue a temporary token and prompt for code
+        if (is2FAEnabled) {
+            const tempToken = jwt.sign({ tempId: user.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '10m' });
+            return res.json({ requires2FA: true, tempToken });
+        }
 
         // Check if verified
         const isVerified = user.rows[0].is_verified;
+
+        // Log session to determine if this is a new device or existing
+        const sessionInfo = await logSession(req, user.rows[0].id);
+
+        // Generate Token WITH sessionId included
+        const token = jwt.sign({ id: user.rows[0].id, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
 
         // If NOT verified, send a fresh code so they can verify immediately
         if (!isVerified) {
@@ -188,24 +261,42 @@ const login = async (req, res) => {
 
             try {
                 const name = user.rows[0].first_name || user.rows[0].slug || 'Trader';
-                const welcomeHtml = getWelcomeEmailHtml(name, verificationCode);
-                await sendEmail({
-                    email: email,
-                    subject: 'Verify your Fydblock Email',
-                    message: welcomeHtml
-                });
+                await sendVerificationEmail(email, verificationCode, name);
             } catch (emailErr) {
                 console.error('[Login] Failed to send verification email:', emailErr.message);
             }
-        }
+        } else if (!sessionInfo.isVerified) {
+            // Already verified, but this is a NEW DEVICE -> send device verification code
+            const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
+            // We temporarily recycle `verification_token` and `is_verified` state for this check? 
+            // Or we just set verification_token and require them to verify it.
+            await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationCode, user.rows[0].id]);
 
-        // Log session
-        const sessionDbId = await logSession(req, user.rows[0].id);
+            try {
+                const name = user.rows[0].first_name || user.rows[0].slug || 'Trader';
+                await sendDeviceVerificationEmail(email, verificationCode, sessionInfo, name);
+            } catch (emailErr) {
+                console.error('[Login] Failed to send device verification email:', emailErr.message);
+            }
+
+            return res.json({
+                token, // Return token so they can access the /verify-email endpoint
+                requires_device_verification: true,
+                sessionId: sessionInfo.sessionId,
+                user: {
+                    id: user.rows[0].id,
+                    email: user.rows[0].email,
+                    role: user.rows[0].role,
+                    slug: user.rows[0].slug,
+                    is_verified: true // Technically they are email-verified, but we need device verification
+                }
+            });
+        }
 
         // ? CRITICAL FIX: Send 'role' and 'is_verified' in the response
         res.json({
             token,
-            sessionId: sessionDbId, // <--- NEW
+            sessionId: sessionInfo.sessionId, // <--- NEW
             user: {
                 id: user.rows[0].id,
                 email: user.rows[0].email,
@@ -244,12 +335,14 @@ const googleAuth = async (req, res) => {
         let userId;
         let role = 'user';
         let slug;
+        let is2FAEnabled = false; // Default for new users or if not found
 
         if (userCheck.rows.length > 0) {
             // User exists
             userId = userCheck.rows[0].id;
             role = userCheck.rows[0].role;
             slug = userCheck.rows[0].slug;
+            is2FAEnabled = userCheck.rows[0].is_two_factor_enabled;
 
             if (!userCheck.rows[0].google_id) {
                 await pool.query('UPDATE users SET google_id = $1 WHERE id = $2', [googleId, userId]);
@@ -277,25 +370,58 @@ const googleAuth = async (req, res) => {
             }
 
             const newUser = await pool.query(
-                'INSERT INTO users (email, google_id, slug, full_name, referred_by) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+                'INSERT INTO users (email, google_id, slug, full_name, referred_by, is_verified) VALUES ($1, $2, $3, $4, $5, TRUE) RETURNING id', // Google users are considered verified
                 [email, googleId, slug, name, referredBy]
             );
             userId = newUser.rows[0].id;
+            // is2FAEnabled remains false for new users
+        }
+
+        // If 2FA is enabled, issue a temporary token and prompt for code
+        if (is2FAEnabled) {
+            const tempToken = jwt.sign({ tempId: userId }, process.env.JWT_SECRET, { expiresIn: '10m' });
+            return res.json({ requires2FA: true, tempToken });
         }
 
         // Log session
-        const sessionDbId = await logSession(req, userId);
+        const sessionInfo = await logSession(req, userId);
 
-        const appToken = jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+        const appToken = jwt.sign({ id: userId, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+        // Device Verification logic for Google Auth
+        if (!sessionInfo.isVerified) {
+            const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
+            await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationCode, userId]);
+
+            try {
+                await sendDeviceVerificationEmail(email, verificationCode, sessionInfo, name || email);
+            } catch (emailErr) {
+                console.error('[GoogleAuth] Failed to send device verification email:', emailErr.message);
+            }
+
+            return res.json({
+                token: appToken,
+                requires_device_verification: true,
+                sessionId: sessionInfo.sessionId,
+                user: {
+                    id: userId,
+                    email,
+                    role,
+                    slug,
+                    is_verified: true
+                }
+            });
+        }
 
         res.json({
             token: appToken,
-            sessionId: sessionDbId, // <--- NEW
+            sessionId: sessionInfo.sessionId,
             user: {
                 id: userId,
                 email,
                 role,
-                slug
+                slug,
+                is_verified: true
             }
         });
 
@@ -422,7 +548,7 @@ const verifyEmail = async (req, res) => {
     const userId = req.user.id; // From Bearer Token
 
     try {
-        const user = await pool.query('SELECT verification_token FROM users WHERE id = $1', [userId]);
+        const user = await pool.query('SELECT full_name, slug, email, verification_token FROM users WHERE id = $1', [userId]);
 
         if (user.rows.length === 0) {
             return res.status(404).json({ message: 'User not found' });
@@ -436,8 +562,44 @@ const verifyEmail = async (req, res) => {
 
         await pool.query('UPDATE users SET is_verified = TRUE, verification_token = NULL WHERE id = $1', [userId]);
 
+        // --- NEW: Send "New Login Detected" email and verify session ---
+        // Find the most recent unverified session for this user and mark it verified
+        const sessionRes = await pool.query(
+            `UPDATE user_sessions 
+             SET is_verified = TRUE 
+             WHERE id = (
+                 SELECT id FROM user_sessions 
+                 WHERE user_id = $1 AND is_active = true AND is_verified = false 
+                 ORDER BY created_at DESC LIMIT 1
+             )
+             RETURNING ip_address, browser, os, device_type`,
+            [userId]
+        );
+
+        if (sessionRes.rows.length > 0) {
+            const session = sessionRes.rows[0];
+            const name = user.rows[0].full_name || user.rows[0].slug || 'Trader';
+            const deviceString = `${session.os} - ${session.browser} (${session.device_type})`;
+
+            const location = 'Unknown Location';
+            const timeString = new Date().toLocaleString();
+
+            const loginHtml = getNewLoginEmailHtml(name, deviceString, location, timeString, session.ip_address);
+
+            try {
+                await sendEmail({
+                    email: user.rows[0].email,
+                    subject: 'New Login Detected - Fydblock',
+                    message: loginHtml
+                });
+            } catch (emailErr) {
+                console.error('[VerifyEmail] Failed to send new login notification email:', emailErr.message);
+            }
+        }
+
         res.json({ message: 'Email verified successfully', is_verified: true });
     } catch (err) {
+        console.error("Verify Email Error:", err.message);
         res.status(500).send('Server Error');
     }
 };
@@ -460,12 +622,7 @@ const resendVerificationCode = async (req, res) => {
         await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationCode, userId]);
 
         // Send Email
-        const welcomeHtml = getWelcomeEmailHtml(name, verificationCode);
-        await sendEmail({
-            email: email,
-            subject: 'Resend: Verify your Fydblock Email',
-            message: welcomeHtml
-        });
+        await sendVerificationEmail(email, verificationCode, name);
 
         res.json({ message: 'Verification code sent successfully' });
     } catch (err) {
@@ -511,4 +668,89 @@ const changePassword = async (req, res) => {
     }
 };
 
-module.exports = { register, login, googleAuth, forgotPassword, resetPassword, verifyEmail, resendVerificationCode, changePassword };
+const verify2FA = async (req, res) => {
+    const { tempToken, code } = req.body;
+
+    if (!tempToken || !code) return res.status(400).json({ message: 'Missing token or verification code.' });
+
+    try {
+        // Verify temp token
+        const decoded = jwt.verify(tempToken, process.env.JWT_SECRET);
+        const userId = decoded.tempId;
+
+        const userRes = await pool.query('SELECT * FROM users WHERE id = $1', [userId]);
+        if (userRes.rows.length === 0) return res.status(404).json({ message: 'User not found' });
+
+        const user = userRes.rows[0];
+
+        if (!user.is_two_factor_enabled || !user.two_factor_secret) {
+            return res.status(400).json({ message: '2FA is not enabled for this user.' });
+        }
+
+        // Verify the code
+        const verified = speakeasy.totp.verify({
+            secret: user.two_factor_secret,
+            encoding: 'base32',
+            token: code
+        });
+
+        if (!verified) {
+            return res.status(400).json({ message: 'Invalid 2FA code.' });
+        }
+
+        // 2FA Successful, proceed to normal login flow
+        const isVerified = user.is_verified;
+
+        // Log session
+        const sessionInfo = await logSession(req, userId);
+
+        // Generate final token
+        const token = jwt.sign({ id: userId, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+        // If NOT verified, send a fresh code so they can verify immediately
+        if (!isVerified) {
+            const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
+            try {
+                await sendVerificationEmail(user.email, verificationCode);
+            } catch (emailErr) {
+                console.error("Failed to implicitly send verification email:", emailErr);
+            }
+            await pool.query(
+                'UPDATE users SET verification_token = $1 WHERE id = $2',
+                [verificationCode, userId]
+            );
+        }
+
+        // Device Verification logic
+        if (!sessionInfo.isVerified) {
+            const code = Math.floor(100000 + Math.random() * 900000).toString();
+            await sendDeviceVerificationEmail(user.email, code, sessionInfo);
+            await pool.query(
+                'UPDATE user_sessions SET verification_code = $1, verification_expires_at = NOW() + INTERVAL \'15 minutes\' WHERE id = $2',
+                [code, sessionInfo.sessionId]
+            );
+        }
+
+        res.json({
+            token,
+            sessionId: sessionInfo.sessionId,
+            requires_device_verification: !sessionInfo.isVerified,
+            user: {
+                id: user.id,
+                email: user.email,
+                role: user.role,
+                is_verified: isVerified,
+                requires_verification: !isVerified
+            }
+        });
+
+    } catch (err) {
+        console.error("verify2FA Error:", err.message);
+        if (err.name === 'TokenExpiredError') {
+            return res.status(401).json({ message: 'Login session expired. Please log in again.' });
+        }
+        res.status(500).json({ message: 'Server error during 2FA verification.' });
+    }
+};
+
+module.exports = { register, login, googleAuth, forgotPassword, resetPassword, verifyEmail, resendVerificationCode, changePassword, verify2FA };

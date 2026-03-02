@@ -488,4 +488,33 @@ const getBotDetails = async (req, res) => {
     }
 };
 
-module.exports = { getOverview, getUsers, getUserDetails, getBotDetails, getAdminBots, deleteUser, updateUser, getSystemLogs };
+// @desc Get User Sessions
+const getUserSessions = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const sessions = await pool.query(`
+            SELECT id, ip_address, user_agent, device_type, browser, os, location, is_active, is_verified, last_active, created_at
+            FROM user_sessions
+            WHERE user_id = $1
+            ORDER BY created_at DESC
+        `, [id]);
+        res.json(sessions.rows);
+    } catch (err) {
+        console.error(err);
+        res.status(500).send('Server Error');
+    }
+};
+
+// @desc Approve Session (Manual Verification)
+const approveSession = async (req, res) => {
+    try {
+        const { sessionId } = req.params;
+        await pool.query('UPDATE user_sessions SET is_verified = true WHERE id = $1', [sessionId]);
+        res.json({ message: 'Session approved successfully' });
+    } catch (err) {
+        console.error(err);
+        res.status(500).send('Server Error');
+    }
+};
+
+module.exports = { getOverview, getUsers, getUserDetails, getBotDetails, getAdminBots, deleteUser, updateUser, getSystemLogs, getUserSessions, approveSession };
