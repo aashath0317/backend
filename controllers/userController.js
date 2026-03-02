@@ -200,6 +200,34 @@ const addExchange = async (req, res) => {
                             private: 'https://api-demo.bybit.com'
                         };
                     }
+                } else if (exchangeId === 'binance') {
+                    // Manual Binance Demo Trading Support (Dual Market)
+                    const spotEx = new ccxt.pro.binance({ ...config, options: { defaultType: 'spot' } });
+                    const futureEx = new ccxt.pro.binance({ ...config, options: { defaultType: 'future' } });
+
+                    if (typeof spotEx.enableDemoTrading === 'function') {
+                        spotEx.enableDemoTrading(true);
+                        futureEx.enableDemoTrading(true);
+                    } else {
+                        spotEx.setSandboxMode(true);
+                        futureEx.setSandboxMode(true);
+                    }
+
+                    try {
+                        console.log(`[DEBUG binance_paper] Validating both Spot and Futures markets...`);
+                        await Promise.all([spotEx.fetchBalance(), futureEx.fetchBalance()]);
+                        console.log(`[DEBUG binance_paper] Dual-Market Validation Successful.`);
+                    } catch (authErr) {
+                        console.error(`Exchange Auth Error (${exchangeId} Paper Dual-Market):`, authErr.message);
+                        return res.status(400).json({ message: `Authentication failed on Binance Testnet: ${authErr.message}` });
+                    } finally {
+                        await spotEx.close();
+                        await futureEx.close();
+                    }
+
+                    // Skip the regular validation below since we just did it
+                    return proceedWithSave();
+
                 } else if (ex.has['sandbox']) {
                     ex.setSandboxMode(true);
                 } else if (exchangeId === 'okx') {
@@ -212,13 +240,44 @@ const addExchange = async (req, res) => {
                 }
             }
 
-            // Validate keys by fetching balance
+            // Validate keys by fetching balance (for all except the special binance dual-market check above)
             try {
                 await ex.fetchBalance();
             } catch (authErr) {
                 console.error(`Exchange Auth Error (${exchangeId}):`, authErr.message);
                 return res.status(400).json({ message: `Authentication failed: ${authErr.message}` });
             }
+
+            // Helper to proceed with database save
+            async function proceedWithSave() {
+                const encryptedKey = encrypt(api_key);
+                const encryptedSecret = encrypt(api_secret);
+                const encryptedPassphrase = passphrase ? encrypt(passphrase) : null;
+
+                // Check if already exists
+                const existing = await pool.query(
+                    'SELECT * FROM user_exchanges WHERE user_id = $1 AND exchange_name = $2',
+                    [req.user.id, exchange_name]
+                );
+
+                if (existing.rows.length > 0) {
+                    await pool.query(
+                        'UPDATE user_exchanges SET api_key = $1, api_secret = $2, passphrase = $3 WHERE user_id = $4 AND exchange_name = $5',
+                        [encryptedKey, encryptedSecret, encryptedPassphrase, req.user.id, exchange_name]
+                    );
+                    invalidateUserExchange(exchange_name, req.user.id);
+                    return res.json({ message: 'Exchange updated successfully' });
+                }
+
+                const newExchange = await pool.query(
+                    'INSERT INTO user_exchanges (user_id, exchange_name, api_key, api_secret, passphrase, connection_type) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+                    [req.user.id, exchange_name, encryptedKey, encryptedSecret, encryptedPassphrase, 'manual']
+                );
+
+                res.json({ message: 'Exchange added successfully', exchange: newExchange.rows[0] });
+            }
+
+            return proceedWithSave();
 
         } else {
             return res.status(400).json({ message: 'Invalid exchange' });
@@ -318,20 +377,31 @@ const createBot = async (req, res) => {
             await pool.query('INSERT INTO subscriptions (user_id, plan_type, billing_cycle) VALUES ($1, $2, $3)', [req.user.id, plan, billing_cycle]);
         }
 
-        // Find correct keys
+        // Find correct keys — use the specific exchange requested in config, not just the first one
+        const configObj_early = typeof config === 'object' ? config : JSON.parse(config || '{}');
+        const requestedExchange = (configObj_early.exchange || '').toLowerCase().replace(/_paper/i, '');
+
         let exchangeQuery = 'SELECT * FROM user_exchanges WHERE user_id = $1 ';
         exchangeQuery += mode === 'paper' ? "AND exchange_name LIKE '%_paper' " : "AND exchange_name NOT LIKE '%_paper' ";
+
+        const exchangeParams = [req.user.id];
+        if (requestedExchange && requestedExchange !== 'mock') {
+            exchangeQuery += `AND exchange_name ILIKE $2 `;
+            exchangeParams.push(`%${requestedExchange}%`);
+        }
         exchangeQuery += 'ORDER BY created_at DESC LIMIT 1';
 
-        const exchangeRes = await pool.query(exchangeQuery, [req.user.id]);
+        console.log(`[createBot] Looking for exchange key: ${requestedExchange}, mode: ${mode}`);
+        const exchangeRes = await pool.query(exchangeQuery, exchangeParams);
 
         // Strict check: Must have keys for EITHER mode now
         if (exchangeRes.rows.length === 0) {
-            return res.status(400).json({ message: `No ${mode} exchange connected. Please connect keys first.` });
+            return res.status(400).json({ message: `No ${mode} exchange connected for '${requestedExchange}'. Please connect keys first.` });
         }
 
         const exchangeData = exchangeRes.rows[0];
         const exchangeId = exchangeData.exchange_id;
+        console.log(`[createBot] Using exchange key: ${exchangeData.exchange_name}`);
 
         console.log("createBot Payload:", JSON.stringify(req.body, null, 2)); // DEBUG LOG
         let configObj = typeof config === 'object' ? config : JSON.parse(config || '{}');
@@ -399,6 +469,10 @@ const createBot = async (req, res) => {
                     grid_gap: parseFloat(strategy.grid_gap || 0),
                     trailing_up: !!strategy.trailing_up,
                     trailing_down: !!strategy.trailing_down,
+                    profit_mode: strategy.profit_mode || 'USDT_ONLY',
+                    fiat_profit_style: strategy.fiat_profit_style || 'SPLIT',
+                    profit_split_ratio: parseFloat(strategy.profit_split_ratio || 0.5),
+                    profit_currency_type: strategy.profit_currency_type || 'quote',
                     initial_base_balance_allocation: parseFloat(strategy.initial_base_balance_allocation || 0),
                     initial_quote_balance_allocation: parseFloat(strategy.initial_quote_balance_allocation || 0)
                 },
@@ -535,7 +609,11 @@ const toggleBot = async (req, res) => {
                             amount_per_grid: parseFloat(strategy.amount_per_grid || 0),
                             grid_gap: parseFloat(strategy.grid_gap || 0),
                             trailing_up: !!strategy.trailing_up,
-                            trailing_down: !!strategy.trailing_down
+                            trailing_down: !!strategy.trailing_down,
+                            profit_mode: strategy.profit_mode || 'USDT_ONLY',
+                            fiat_profit_style: strategy.fiat_profit_style || 'SPLIT',
+                            profit_split_ratio: parseFloat(strategy.profit_split_ratio || 0.5),
+                            profit_currency_type: strategy.profit_currency_type || 'quote'
                         },
                         risk_management: config.risk_management || null
                     });
@@ -633,7 +711,11 @@ const updateBot = async (req, res) => {
                         amount_per_grid: parseFloat(strategy.amount_per_grid || 0),
                         grid_gap: parseFloat(strategy.grid_gap || 0),
                         trailing_up: !!strategy.trailing_up,
-                        trailing_down: !!strategy.trailing_down
+                        trailing_down: !!strategy.trailing_down,
+                        profit_mode: strategy.profit_mode || 'USDT_ONLY',
+                        fiat_profit_style: strategy.fiat_profit_style || 'SPLIT',
+                        profit_split_ratio: parseFloat(strategy.profit_split_ratio || 0.5),
+                        profit_currency_type: strategy.profit_currency_type || 'quote'
                     },
                     risk_management: newConfig.risk_management || null
                 });
@@ -754,14 +836,19 @@ const getUserBots = async (req, res) => {
             // 3. [FIX] Always fetch Sparkline from DB for consistency
             try {
                 const sparkRes = await pool.query(
-                    `SELECT total_profit FROM bot_snapshots 
+                    `SELECT total_profit, total_profit_coin FROM bot_snapshots 
                          WHERE bot_id = $1 
                          ORDER BY recorded_at DESC 
                          LIMIT 168`,
                     [bot.bot_id]
                 );
                 // Store as [oldest, ..., newest]
-                sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit)).reverse();
+                const profitMode = config.strategy?.profit_mode || config.profit_mode || config.profitMode || 'USDT_ONLY';
+                if (profitMode === 'COIN_ONLY') {
+                    sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit_coin || 0)).reverse();
+                } else {
+                    sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit || 0)).reverse();
+                }
             } catch (e) {
                 console.error(`Error fetching sparkline for bot ${bot.bot_id}:`, e.message);
                 sparkline = [];
@@ -771,6 +858,8 @@ const getUserBots = async (req, res) => {
                 ...bot,
                 invested_capital: parseFloat(config.strategy?.investment || 0).toFixed(2),
                 total_profit: config.total_profit || (0).toFixed(2),
+                total_profit_coin: config.total_profit_coin || 0,
+                coin_symbol: config.coin_symbol || bot.quote_currency || '',
                 is_running: bot.status === 'running' || bot.status === 'active',
                 sparkline: sparkline,
                 holdings: holdings,
@@ -848,13 +937,23 @@ const getDashboard = async (req, res) => {
 
                 // Fetch Sparkline
                 const sparkRes = await pool.query(
-                    `SELECT total_profit FROM bot_snapshots 
+                    `SELECT total_profit, total_profit_coin FROM bot_snapshots 
                      WHERE bot_id = $1 
                      ORDER BY recorded_at DESC 
                      LIMIT 168`,
                     [bot.bot_id]
                 );
-                bot.sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit)).reverse();
+                const profitMode = config.strategy?.profit_mode || config.profit_mode || config.profitMode || 'USDT_ONLY';
+                if (profitMode === 'COIN_ONLY') {
+                    bot.sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit_coin || 0)).reverse();
+                } else {
+                    bot.sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit || 0)).reverse();
+                }
+                bot.total_profit_coin = config.total_profit_coin || 0;
+                bot.coin_symbol = config.coin_symbol || bot.quote_currency || '';
+                bot.total_profit = config.total_profit || (0).toFixed(2);
+                bot.invested_capital = parseFloat(config.strategy?.investment || 0).toFixed(2);
+                bot.is_running = bot.status === 'running' || bot.status === 'active';
             } catch (e) {
                 bot.sparkline = [];
             }
@@ -867,74 +966,89 @@ const getDashboard = async (req, res) => {
         else if (tfParam === '30d') chartIntervalStr = '30 days';
         else if (tfParam === 'all') chartIntervalStr = '100 years';
 
-        const profitHistoryQuery = await pool.query(`
-            SELECT 
-                date_trunc('hour', bs.recorded_at) as snapshot_time,
-                SUM(bs.total_profit) as value
-            FROM bot_snapshots bs
-            JOIN bots b ON bs.bot_id = b.bot_id
-            WHERE b.user_id = $1 
-              AND (b.config::json->>'mode')::text = $2
-              AND bs.recorded_at > NOW() - INTERVAL '${chartIntervalStr}'
-            GROUP BY snapshot_time
-            ORDER BY snapshot_time ASC
-        `, [req.user.id, mode]);
-
-        const rawData = profitHistoryQuery.rows;
         const chartData = [];
+        const botIds = filteredBots.map(b => b.bot_id);
 
-        // Calculate initial total profit across all bots to normalize the chart
-        let initialTotalProfit = 0;
-        if (tfParam !== 'all') {
-            const initialProfitQuery = await pool.query(`
-                SELECT SUM(initial_value) as total_initial
+        if (botIds.length > 0) {
+            const profitHistoryQuery = await pool.query(`
+                SELECT 
+                    snapshot_time,
+                    SUM(total_profit) as value
                 FROM (
-                    SELECT DISTINCT ON (bs.bot_id) bs.total_profit as initial_value
-                    FROM bot_snapshots bs
-                    JOIN bots b ON bs.bot_id = b.bot_id
-                    WHERE b.user_id = $1 
-                      AND (b.config::json->>'mode')::text = $2
-                      AND bs.recorded_at <= NOW() - INTERVAL '${chartIntervalStr}'
-                    ORDER BY bs.bot_id, bs.recorded_at DESC
-                ) sub
-            `, [req.user.id, mode]);
-            initialTotalProfit = parseFloat(initialProfitQuery.rows[0]?.total_initial || 0);
-        }
+                    SELECT DISTINCT ON (bot_id, date_trunc('hour', recorded_at))
+                        bot_id,
+                        date_trunc('hour', recorded_at) as snapshot_time,
+                        total_profit
+                    FROM bot_snapshots
+                    WHERE bot_id = ANY($1::int[])
+                      AND recorded_at > NOW() - INTERVAL '${chartIntervalStr}'
+                    ORDER BY bot_id, snapshot_time, recorded_at DESC
+                ) latest_per_hour
+                GROUP BY snapshot_time
+                ORDER BY snapshot_time ASC
+            `, [botIds]);
 
-        // Generate normalized chart data (relative profit)
-        if (rawData.length > 0) {
-            // Ensure the chart starts from 0 at the beginning of the timeframe
-            let msAgo = 24 * 3600 * 1000;
-            if (tfParam === '7d') msAgo = 7 * 24 * 3600 * 1000;
-            else if (tfParam === '30d') msAgo = 30 * 24 * 3600 * 1000;
-            else if (tfParam === 'all') msAgo = 365 * 24 * 3600 * 1000;
+            const rawData = profitHistoryQuery.rows;
 
-            const startD = new Date(Date.now() - msAgo);
-            chartData.push({
-                date: tfParam === '24h' ? startD.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : startD.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-                value: 0
-            });
+            // Calculate initial total profit across all bots to normalize the chart
+            let initialTotalProfit = 0;
+            if (tfParam !== 'all') {
+                const initialProfitQuery = await pool.query(`
+                    SELECT SUM(initial_value) as total_initial
+                    FROM (
+                        SELECT DISTINCT ON (bot_id) total_profit as initial_value
+                        FROM bot_snapshots
+                        WHERE bot_id = ANY($1::int[])
+                          AND recorded_at <= NOW() - INTERVAL '${chartIntervalStr}'
+                        ORDER BY bot_id, recorded_at DESC
+                    ) sub
+                `, [botIds]);
+                initialTotalProfit = parseFloat(initialProfitQuery.rows[0]?.total_initial || 0);
+            }
 
-            for (let i = 0; i < rawData.length; i++) {
-                const dateObj = new Date(rawData[i].snapshot_time);
-                const label = (tfParam === '24h')
-                    ? dateObj.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
-                    : dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+            // Generate normalized chart data (relative profit)
+            if (rawData.length > 0) {
+                // Ensure the chart starts from 0 at the beginning of the timeframe
+                let msAgo = 24 * 3600 * 1000;
+                if (tfParam === '7d') msAgo = 7 * 24 * 3600 * 1000;
+                else if (tfParam === '30d') msAgo = 30 * 24 * 3600 * 1000;
+                else if (tfParam === 'all') msAgo = 365 * 24 * 3600 * 1000;
 
-                let relativeValue = parseFloat(rawData[i].value) - initialTotalProfit;
-                if (relativeValue < 0 && tfParam !== 'all') relativeValue = 0;
-
+                const startD = new Date(Date.now() - msAgo);
                 chartData.push({
-                    date: label,
-                    value: relativeValue
+                    timestamp: startD.getTime(),
+                    date: tfParam === '24h' ? startD.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : startD.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+                    value: 0
                 });
+
+                for (let i = 0; i < rawData.length; i++) {
+                    const dateObj = new Date(rawData[i].snapshot_time);
+                    const label = (tfParam === '24h')
+                        ? dateObj.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
+                        : dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+                    let relativeValue = parseFloat(rawData[i].value) - initialTotalProfit;
+                    if (relativeValue < 0 && tfParam !== 'all') relativeValue = 0;
+
+                    chartData.push({
+                        timestamp: dateObj.getTime(),
+                        date: label,
+                        value: relativeValue
+                    });
+                }
+            } else {
+                // If no data, still push a flat 0 line
+                let msAgo = tfParam === '24h' ? 24 * 3600 * 1000 : 7 * 24 * 3600 * 1000;
+                const startD = new Date(Date.now() - msAgo);
+                chartData.push({ timestamp: startD.getTime(), date: startD.toLocaleDateString(), value: 0 });
+                chartData.push({ timestamp: Date.now(), date: new Date().toLocaleDateString(), value: 0 });
             }
         } else {
-            // If no data, still push a flat 0 line
+            // No bots match criteria
             let msAgo = tfParam === '24h' ? 24 * 3600 * 1000 : 7 * 24 * 3600 * 1000;
             const startD = new Date(Date.now() - msAgo);
-            chartData.push({ date: startD.toLocaleDateString(), value: 0 });
-            chartData.push({ date: new Date().toLocaleDateString(), value: 0 });
+            chartData.push({ timestamp: startD.getTime(), date: startD.toLocaleDateString(), value: 0 });
+            chartData.push({ timestamp: Date.now(), date: new Date().toLocaleDateString(), value: 0 });
         }
 
         // Downsample chart data to prevent massive arrays (max ~200 points)
@@ -1036,7 +1150,6 @@ const getDashboard = async (req, res) => {
                                 try { tickers = await exchangeInstance.fetchTickers(symbolsToFetch); } catch (e) { }
                             }
 
-                            // Calculate Totals For This API Key
                             let apiLiveTotal = 0;
                             let apiLiveAvailable = 0;
                             let apiLiveLocked = 0;
@@ -1070,7 +1183,6 @@ const getDashboard = async (req, res) => {
                     }
                 }));
 
-                // Update final globals
                 if (aggregateLiveTotal > 0) {
                     currentEquity = aggregateLiveTotal;
                     balances.available = aggregateLiveAvailable;
@@ -1135,7 +1247,7 @@ const getDashboard = async (req, res) => {
 
 // [FIXED] getPortfolio now FORCES API connection for Paper mode
 const getPortfolio = async (req, res) => {
-    const { mode = 'live', exchange: exchangeQuery = 'ALL' } = req.query;
+    const { mode = 'live', exchange: exchangeQuery = 'ALL', timeframe = '24h' } = req.query;
 
     try {
         // 1. Get Keys
@@ -1160,32 +1272,63 @@ const getPortfolio = async (req, res) => {
             let historyData = [];
             let currentTotal = 0;
             try {
+                // Calculate time bounds based on timeframe
+                const tfParam = timeframe.toLowerCase();
+                let chartIntervalStr = '24 hours';
+                let groupBy = "DATE_TRUNC('hour', recorded_at)"; // default for 24h
+
+                if (tfParam === '7d') {
+                    chartIntervalStr = '7 days';
+                    groupBy = "DATE_TRUNC('hour', recorded_at)"; // High resolution for smooth 7D charts
+                } else if (tfParam === '30d') {
+                    chartIntervalStr = '30 days';
+                    groupBy = "DATE_TRUNC('day', recorded_at)";
+                } else if (tfParam === 'all') {
+                    chartIntervalStr = '10 years';
+                    groupBy = "DATE_TRUNC('week', recorded_at)";
+                }
+
                 let historyQuery;
                 if (exchangeQuery === 'ALL') {
+                    // Average the intra-period snapshots per exchange FIRST, then sum them together.
                     historyQuery = await pool.query(`
-                        SELECT SUM(total_value) as total_value, DATE_TRUNC('hour', recorded_at) as recorded_at
-                        FROM ${histModeTable}
-                        WHERE user_id = $1
-                        GROUP BY DATE_TRUNC('hour', recorded_at)
-                        ORDER BY recorded_at DESC 
-                        LIMIT 24
+                        SELECT SUM(avg_val) as total_value, time_bucket as recorded_at
+                        FROM (
+                            SELECT exchange_name, ${groupBy} as time_bucket, AVG(total_value) as avg_val
+                            FROM ${histModeTable}
+                            WHERE user_id = $1 AND recorded_at > NOW() - INTERVAL '${chartIntervalStr}'
+                            GROUP BY exchange_name, ${groupBy}
+                        ) sub
+                        GROUP BY time_bucket
+                        ORDER BY time_bucket DESC 
                     `, [req.user.id]);
                 } else {
+                    // Average the intra-period snapshots for a specific exchange to prevent inflation
                     historyQuery = await pool.query(`
-                        SELECT total_value, recorded_at 
+                        SELECT AVG(total_value) as total_value, ${groupBy} as recorded_at 
                         FROM ${histModeTable}
                         WHERE user_id = $1 AND exchange_name ILIKE $2
+                        AND recorded_at > NOW() - INTERVAL '${chartIntervalStr}'
+                        GROUP BY ${groupBy}
                         ORDER BY recorded_at DESC 
-                        LIMIT 24
                     `, [req.user.id, `%${exchangeQuery}%`]);
                 }
 
                 if (historyQuery.rows.length > 0) {
                     historyData = historyQuery.rows.map(r => ({
                         value: parseFloat(r.total_value),
-                        name: r.recorded_at
+                        name: r.recorded_at,
+                        timestamp: new Date(r.recorded_at).getTime()
                     })).reverse();
                     currentTotal = parseFloat(historyQuery.rows[0].total_value);
+                } else {
+                    // Populate initial flatline array if no history exists for the timeframe yet
+                    let msAgo = 24 * 3600 * 1000;
+                    if (tfParam === '7d') msAgo = 7 * 24 * 3600 * 1000;
+                    else if (tfParam === '30d') msAgo = 30 * 24 * 3600 * 1000;
+
+                    const startD = new Date(Date.now() - msAgo);
+                    historyData.push({ timestamp: startD.getTime(), name: startD.toISOString(), value: 0 });
                 }
             } catch (e) { console.error("Portfolio History Error:", e); }
             return { historyData, currentTotal };
@@ -1346,39 +1489,21 @@ const getPortfolio = async (req, res) => {
                     const isDesync = totalReserved > amount * 1.5; // Tolerance buffer
 
                     // Select deduction amount
-                    // If OKX/Binance etc (Real API), we trust the Exchange's "Used" field -> Deduct only internal Idle
-                    // Unless it's a Desync, then we ignore internal allocs.
                     let deductionAmount = 0;
 
                     if (isDesync) {
                         console.warn(`[Portfolio] Desync detected for ${symbol}. Engine: ${totalReserved}, Exch: ${amount}. Ignoring allocation.`);
                         deductionAmount = 0;
                     } else {
-                        // For OKX Paper (Sandbox), we acts like Live (Deduct Idle). 
-                        // Only strictly virtual paper needs Total deduction.
-                        // Assuming we are mostly using OKX/Binance here:
-                        deductionAmount = (mode === 'paper' && !exchangeData.exchange_name.includes('okx')) ? (alloc.total || 0) : (alloc.idle || 0);
+                        // Real exchanges (Bybit, OKX, Binance) already reflect accurate free balance.
+                        // The exchange 'free' field already excludes locked order funds.
+                        // Only mock/simulated exchanges need engine allocation deduction.
+                        const isMock = exchangeData.exchange_name.toLowerCase().includes('mock');
+                        deductionAmount = isMock ? (alloc.total || 0) : 0;
                     }
 
+                    // For real exchanges, just trust the exchange's free balance directly.
                     let effectiveFree = exchangeFree - deductionAmount;
-
-                    // Fallback: If calculation says 0, but Exchange says we have Free funds,
-                    // and we suspect the remaining "Idle" is also stale/ghost:
-                    if (effectiveFree <= 0 && exchangeFree > 0) {
-                        // Heuristic: If we are blocked but have money, let the user trade.
-                        // The failure will happen at order placement if real collision occurs.
-                        console.log(`[Portfolio] ${symbol} Overridden: Calc ${effectiveFree} -> Force ${exchangeFree}`);
-                        effectiveFree = exchangeFree;
-                    }
-
-                    // Sanity Check: If Total - AllocTotal < Effective, clamp it?
-                    // RealAvailable <= (Total - AllocTotal) is also a valid check for overall consistency.
-                    const theoreticalMax = amount - totalReserved;
-                    // If desync, ignore theoreticalMax check
-                    if (!isDesync) {
-                        // effectiveFree = Math.min(effectiveFree, theoreticalMax);
-                    }
-
                     if (effectiveFree < 0) effectiveFree = 0;
 
                     if (totalReserved > 0) {
@@ -1514,15 +1639,26 @@ const getPortfolio = async (req, res) => {
         if (totalValue > 0) {
             historyData.push({
                 value: totalValue,
-                name: new Date().toISOString()
+                name: new Date().toISOString(),
+                timestamp: Date.now()
             });
         }
 
         if (historyData.length < 2) {
-            historyData = [
-                { value: totalValue, name: new Date(Date.now() - 3600000).toISOString() },
-                { value: totalValue, name: new Date().toISOString() }
-            ];
+            const histResults = await fetchHistoryData(); // Refetch fallback time handling
+            historyData = histResults.historyData;
+            historyData.push({
+                value: totalValue,
+                name: new Date().toISOString(),
+                timestamp: Date.now()
+            });
+
+            if (historyData.length < 2) {
+                historyData = [
+                    { value: totalValue, name: new Date(Date.now() - 3600000).toISOString(), timestamp: Date.now() - 3600000 },
+                    { value: totalValue, name: new Date().toISOString(), timestamp: Date.now() }
+                ];
+            }
         }
 
         res.json({
@@ -1691,24 +1827,36 @@ const getMarketTickers = async (req, res) => {
 // (Removed old getMarketCandles)
 
 const recordBotTrade = async (req, res) => {
-    const { bot_id, side, price, amount, profit } = req.body;
+    const { bot_id, side, price, amount, profit, profit_currency } = req.body;
     try {
         const botRes = await pool.query("SELECT config FROM bots WHERE bot_id = $1", [bot_id]);
         if (botRes.rows.length > 0) {
             let config = typeof botRes.rows[0].config === 'string' ? JSON.parse(botRes.rows[0].config) : botRes.rows[0].config;
-            let currentProfit = parseFloat(config.total_profit || 0);
+
+            // Determine if profit is Fiat (USDT/USDC/DAI/BUSD) or Coin
+            const isFiat = !profit_currency || ['USDT', 'USDC', 'DAI', 'BUSD', 'USD'].includes(profit_currency.toUpperCase());
 
             if (profit !== undefined && profit !== null) {
-                currentProfit += parseFloat(profit);
-            }
-            else if (side === 'sell') {
+                if (isFiat) {
+                    let currentProfit = parseFloat(config.total_profit || 0);
+                    currentProfit += parseFloat(profit);
+                    config.total_profit = currentProfit.toFixed(4);
+                } else {
+                    let currentCoinProfit = parseFloat(config.total_profit_coin || 0);
+                    currentCoinProfit += parseFloat(profit);
+                    config.total_profit_coin = currentCoinProfit.toFixed(6);
+                    config.coin_symbol = profit_currency.toUpperCase();
+                }
+            } else if (side === 'sell') {
+                let currentProfit = parseFloat(config.total_profit || 0);
                 const tradeValue = price * amount;
                 currentProfit += tradeValue * 0.005; // Default estimation
+                config.total_profit = currentProfit.toFixed(4);
             }
-            config.total_profit = currentProfit.toFixed(4);
+
             config.trade_count = (config.trade_count || 0) + 1;
             await pool.query("UPDATE bots SET config = $1 WHERE bot_id = $2", [JSON.stringify(config), bot_id]);
-            console.log(`? Trade Recorded: ${side} @ ${price}`);
+            console.log(`? Trade Recorded: ${side} @ ${price} | Profit: ${profit} ${profit_currency || ''}`);
         }
         res.json({ success: true });
     } catch (err) { console.error("Record Error:", err.message); res.status(500).json({ message: "Failed" }); }

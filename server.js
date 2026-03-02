@@ -177,10 +177,11 @@ cron.schedule('0 * * * *', async () => {
                     const cfg = typeof b.config === 'string' ? JSON.parse(b.config || '{}') : b.config;
                     if ((cfg.mode || 'live') === mode) {
                         const profit = parseFloat(cfg.total_profit || 0);
+                        const profitCoin = parseFloat(cfg.total_profit_coin || 0);
                         // Save to bot_snapshots table
                         await pool.query(
-                            `INSERT INTO bot_snapshots (bot_id, total_profit, recorded_at) VALUES ($1, $2, NOW())`,
-                            [b.bot_id, profit]
+                            `INSERT INTO bot_snapshots (bot_id, total_profit, total_profit_coin, recorded_at) VALUES ($1, $2, $3, NOW())`,
+                            [b.bot_id, profit, profitCoin]
                         );
                     }
                 }
