@@ -204,6 +204,7 @@ router.post('/order', (req, res) => {
     // So we just copy the handler logic or abstract it. 
     // Let's implement a clean handler here.
 
+    console.log('MOCK /order req.body:', req.body);
     const { symbol, side, type, quantity, price } = req.body;
 
     if (!quantity || isNaN(parseFloat(quantity))) {
@@ -219,6 +220,8 @@ router.post('/order', (req, res) => {
         price: parseFloat(price || exchangeState.price).toString(),
         amount: parseFloat(quantity).toString(),
         origQty: parseFloat(quantity).toString(), // [FIX] Required for fillOrder
+        executedQty: "0.00000000",
+        cummulativeQuoteQty: "0.00000000",
         side: side.toUpperCase(),
         type: type.toUpperCase(),
         status: "NEW", // Instant fill check next
@@ -227,16 +230,8 @@ router.post('/order', (req, res) => {
         timestamp: Date.now()
     };
 
-    // Simple execution using the shared matching engine
-    // FIX: For MARKET BUY, quantity is in quote currency (USDT). Convert to base.
-    if (newOrder.type === 'MARKET' && newOrder.side === 'BUY') {
-        const quoteAmount = parseFloat(quantity);
-        const baseQty = quoteAmount / exchangeState.price;
-        newOrder.amount = baseQty.toString();
-        newOrder.origQty = baseQty.toString();
-        newOrder.remaining = baseQty.toString();
-        console.log(`[MockExchange] Market BUY: Converting ${quoteAmount} USDT -> ${baseQty.toFixed(6)} base @ ${exchangeState.price}`);
-    }
+    // Fix: Removed double conversion for MARKET BUY. 
+    // The Python bot already calculates base quantity and sends it as 'quantity'.
 
     if (newOrder.type === 'MARKET') {
         fillOrder(newOrder);
@@ -372,13 +367,8 @@ router.post('/api/v3/order', (req, res) => {
         fills: []
     };
 
-    // FIX: For MARKET BUY, quantity is in quote currency (USDT). Convert to base.
-    if (orderType === 'MARKET' && orderSide === 'BUY') {
-        const baseQty = qty / exchangeState.price;
-        newOrder.origQty = baseQty.toString();
-        newOrder.executedQty = "0.00000000";
-        console.log(`[MockExchange] API Market BUY: Converting ${qty} USDT -> ${baseQty.toFixed(6)} base @ ${exchangeState.price}`);
-    }
+    // Fix: Removed double conversion for MARKET BUY.
+    // Binance API expects 'quantity' to be base asset, unless 'quoteOrderQty' is used.
 
     // Simple execution logic
     if (orderType === 'MARKET') {

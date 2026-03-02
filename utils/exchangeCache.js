@@ -60,6 +60,15 @@ function getPublicExchange(exchangeId, sandbox = false) {
                     private: 'https://api-demo.bybit.com'
                 };
             }
+        } else if (normalizedId === 'binance') {
+            exchange.options = exchange.options || {};
+            exchange.options['defaultType'] = 'future';
+
+            if (typeof exchange.enableDemoTrading === 'function') {
+                exchange.enableDemoTrading(true);
+            } else {
+                exchange.setSandboxMode(true);
+            }
         } else if (exchange.has['sandbox']) {
             exchange.setSandboxMode(true);
         }
@@ -132,6 +141,16 @@ function getAuthenticatedExchange({ exchangeId, userId, apiKey, apiSecret, passw
                     public: 'https://api-demo.bybit.com',
                     private: 'https://api-demo.bybit.com'
                 };
+            }
+        } else if (normalizedId === 'binance') {
+            // Manual Binance Demo Trading Support (Default to Futures for Fydblock Backend)
+            exchange.options = exchange.options || {};
+            exchange.options['defaultType'] = 'spot';
+
+            if (typeof exchange.enableDemoTrading === 'function') {
+                exchange.enableDemoTrading(true);
+            } else {
+                exchange.setSandboxMode(true);
             }
         } else if (exchange.has['sandbox']) {
             exchange.setSandboxMode(true);
