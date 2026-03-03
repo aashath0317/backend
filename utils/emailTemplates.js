@@ -385,6 +385,63 @@ const getGeneralNotificationEmailHtml = (message) => {
   return getBaseEmailHtml(content);
 };
 
+// 10. Feedback Received
+const getFeedbackReceivedEmailHtml = (name, ticketTitle) => {
+  const content = `
+      <h1>Feedback Received</h1>
+      <p>Hello ${name || 'Trader'},</p>
+      <p>Thank you for submitting your feedback regarding Fydblock.</p>
+      
+      <div class="info-box">
+          <p style="margin: 0; color: #00FF9D; font-weight: bold;">Ticket: ${ticketTitle}</p>
+      </div>
+
+      <p>Our team will review your inquiry shortly. We appreciate your input as it helps us build a better platform.</p>
+    `;
+  return getBaseEmailHtml(content);
+};
+
+// 11. Feedback Updated
+const getFeedbackUpdatedEmailHtml = (name, ticketTitle, status) => {
+  let statusColor = '#eab308'; // yellow for default
+  if (status === 'Resolved') statusColor = '#00FF9D';
+  if (status === 'In Progress') statusColor = '#3b82f6';
+  if (status === 'Closed') statusColor = '#9ca3af';
+
+  const content = `
+      <h1>Ticket Update</h1>
+      <p>Hello ${name || 'Trader'},</p>
+      <p>Your feedback ticket has been updated by our team.</p>
+      
+      <div class="info-box">
+          <p style="margin: 0; font-weight: bold; padding-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.1);">${ticketTitle}</p>
+          <div style="margin-top: 15px; display: flex; justify-content: space-between;">
+              <span class="label">Status:</span>
+              <span style="color: ${statusColor}; font-weight: bold;">${status}</span>
+          </div>
+      </div>
+
+      <p>You can view the details by logging into your Fydblock dashboard.</p>
+    `;
+  return getBaseEmailHtml(content);
+};
+
+// 12. New Admin Reply
+const getNewReplyEmailHtml = (name, ticketTitle, message) => {
+  const content = `
+      <h1>New Reply on Ticket</h1>
+      <p>Hello ${name || 'Trader'},</p>
+      <p>An administrator has replied to your feedback ticket <strong>"${ticketTitle}"</strong>.</p>
+      
+      <div class="info-box" style="margin-top: 20px; font-style: italic; border-left: 4px solid #00FF9D; padding-left: 15px;">
+          "${message}"
+      </div>
+
+      <p style="margin-top: 20px;">You can view the full conversation and reply by logging into your Fydblock dashboard.</p>
+    `;
+  return getBaseEmailHtml(content);
+};
+
 module.exports = {
   getWelcomeEmailHtml,
   getNewLoginEmailHtml,
@@ -394,5 +451,8 @@ module.exports = {
   getPaymentFailedEmailHtml,
   getPasswordResetEmailHtml,
   getWaitlistConfirmationEmailHtml,
-  getGeneralNotificationEmailHtml
+  getGeneralNotificationEmailHtml,
+  getFeedbackReceivedEmailHtml,
+  getFeedbackUpdatedEmailHtml,
+  getNewReplyEmailHtml
 };

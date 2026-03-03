@@ -97,3 +97,26 @@ CREATE TABLE IF NOT EXISTS portfolio_snapshots_paper (
     total_value DECIMAL(18, 2),
     recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 7. Feedbacks
+CREATE TABLE IF NOT EXISTS feedbacks (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    type VARCHAR(50) NOT NULL,
+    rating INTEGER DEFAULT 0,
+    title VARCHAR(255) NOT NULL,
+    description TEXT NOT NULL,
+    status VARCHAR(50) DEFAULT 'Under Review',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 8. Feedback Replies (Threaded Chat)
+CREATE TABLE IF NOT EXISTS feedback_replies (
+    id SERIAL PRIMARY KEY,
+    feedback_id INTEGER REFERENCES feedbacks(id) ON DELETE CASCADE,
+    sender_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    message TEXT NOT NULL,
+    attachment_url VARCHAR(255),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);

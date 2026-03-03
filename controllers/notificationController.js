@@ -60,6 +60,28 @@ const markNotificationAsRead = async (req, res) => {
     }
 };
 
+// @desc    Mark all personal notifications as read
+// @route   PUT /api/user/notifications/mark-all-read
+// @access  Private
+const markAllNotificationsAsRead = async (req, res) => {
+    try {
+        const userId = req.user.id;
+
+        const query = `
+            UPDATE notifications 
+            SET is_read = TRUE 
+            WHERE user_id = $1 AND is_read = FALSE
+        `;
+
+        await db.query(query, [userId]);
+
+        res.json({ message: 'All personal notifications marked as read' });
+    } catch (err) {
+        console.error('Error in markAllNotificationsAsRead:', err);
+        res.status(500).json({ error: 'Server error marking all notifications as read' });
+    }
+};
+
 // @desc    Create a global broadcast notification (Admin Only)
 // @route   POST /api/admin/notifications/broadcast
 // @access  Private/Admin
@@ -108,6 +130,7 @@ const createUserNotification = async (userId, title, message, type = 'info') => 
 module.exports = {
     getNotifications,
     markNotificationAsRead,
+    markAllNotificationsAsRead,
     broadcastNotification,
     createUserNotification
 };

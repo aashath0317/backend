@@ -63,7 +63,8 @@ const {
 
 const {
     getNotifications,
-    markNotificationAsRead
+    markNotificationAsRead,
+    markAllNotificationsAsRead
 } = require('../controllers/notificationController');
 
 const { protect, protectVerified } = require('../middleware/authMiddleware');
@@ -79,6 +80,7 @@ router.delete('/sessions/:id', protect, revokeSession); // <--- NEW
 
 // --- Notifications ---
 router.get('/notifications', protect, getNotifications);
+router.put('/notifications/mark-all-read', protect, markAllNotificationsAsRead);
 router.put('/notifications/:id/read', protect, markNotificationAsRead);
 
 // --- 2FA Management Routes ---
@@ -106,6 +108,13 @@ router.delete('/bot/:id', protectVerified, deleteBot);          // Delete Bot
 router.get('/dashboard', protectVerified, getDashboard);
 router.get('/daily-stats', protectVerified, getDailyStats); // Mobile specific route
 router.get('/portfolio', protectVerified, getPortfolio);
+
+// --- Feedback ---
+const { submitFeedback, getUserFeedback, getFeedbackReplies, addFeedbackReply } = require('../controllers/feedbackController');
+router.get('/feedback', protectVerified, getUserFeedback);
+router.post('/feedback', protectVerified, submitFeedback);
+router.get('/feedback/:id/replies', protectVerified, getFeedbackReplies);
+router.post('/feedback/:id/replies', protectVerified, upload.single('attachment'), addFeedbackReply);
 
 // --- Terminal / Live Market Data (Public) ---
 router.get('/market-data', getMarketData);
