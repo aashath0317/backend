@@ -39,17 +39,26 @@ const logSession = async (req, userId) => {
         let browser = 'Unknown';
         let os = 'Unknown';
         let deviceType = 'Desktop';
+        let deviceName = '';
 
         if (userAgent.includes('Firefox')) browser = 'Firefox';
         else if (userAgent.includes('Chrome')) browser = 'Chrome';
         else if (userAgent.includes('Safari')) browser = 'Safari';
         else if (userAgent.includes('Edge')) browser = 'Edge';
 
-        if (userAgent.includes('Windows')) os = 'Windows';
-        else if (userAgent.includes('Macintosh')) os = 'macOS';
-        else if (userAgent.includes('Linux')) os = 'Linux';
-        else if (userAgent.includes('Android')) { os = 'Android'; deviceType = 'Mobile'; }
-        else if (userAgent.includes('iPhone') || userAgent.includes('iPad')) { os = 'iOS'; deviceType = 'Mobile'; }
+        if (userAgent.includes('Windows')) { os = 'Windows'; deviceName = 'PC'; }
+        else if (userAgent.includes('Macintosh')) { os = 'macOS'; deviceName = 'Mac'; }
+        else if (userAgent.includes('Linux') && !userAgent.includes('Android')) { os = 'Linux'; deviceName = 'PC'; }
+        else if (userAgent.includes('Android')) {
+            os = 'Android';
+            deviceType = 'Mobile';
+            const match = userAgent.match(/Android[^;]*; ([^;)]+)(?:\s+Build|\))/);
+            deviceName = (match && match[1]) ? match[1].trim() : 'Device';
+        }
+        else if (userAgent.includes('iPhone')) { os = 'iOS'; deviceType = 'Mobile'; deviceName = 'iPhone'; }
+        else if (userAgent.includes('iPad')) { os = 'iOS'; deviceType = 'Mobile'; deviceName = 'iPad'; }
+
+        const displayOs = deviceName ? `${os} (${deviceName})` : os;
 
         // Check for existing active session from the same device and IP
         const existingSessionRes = await pool.query(
@@ -93,14 +102,14 @@ const logSession = async (req, userId) => {
         const sessionRes = await pool.query(
             `INSERT INTO user_sessions (user_id, session_id, ip_address, user_agent, device_type, browser, os, last_active, is_verified) 
              VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, false) RETURNING id`,
-            [userId, newSessionId, ipAddress, userAgent, deviceType, browser, os]
+            [userId, newSessionId, ipAddress, userAgent, deviceType, browser, displayOs]
         );
 
         return {
             sessionId: sessionRes.rows[0].id,
             isNewDevice: true,
             isVerified: false,
-            device: `${os} - ${browser}`,
+            device: `${displayOs} - ${browser}`,
             ip: ipAddress
         };
 
