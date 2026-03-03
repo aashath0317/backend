@@ -51,12 +51,12 @@ const logSession = async (req, userId) => {
         else if (userAgent.includes('Android')) { os = 'Android'; deviceType = 'Mobile'; }
         else if (userAgent.includes('iPhone') || userAgent.includes('iPad')) { os = 'iOS'; deviceType = 'Mobile'; }
 
-        // Check for existing active session from the same device
+        // Check for existing active session from the same device and IP
         const existingSessionRes = await pool.query(
             `SELECT id, last_active, is_verified FROM user_sessions 
-             WHERE user_id = $1 AND browser = $2 AND os = $3 AND device_type = $4 AND is_active = true
+             WHERE user_id = $1 AND ip_address = $2 AND is_active = true
              ORDER BY last_active DESC LIMIT 1`,
-            [userId, browser, os, deviceType]
+            [userId, ipAddress]
         );
 
         const now = new Date();
@@ -200,7 +200,7 @@ const register = async (req, res) => {
         const sessionInfo = await logSession(req, newUser.rows[0].id);
 
         // Generate Token WITH sessionId included
-        const token = jwt.sign({ id: newUser.rows[0].id, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+        const token = jwt.sign({ id: newUser.rows[0].id, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
         res.json({
             token,
@@ -252,7 +252,7 @@ const login = async (req, res) => {
         const sessionInfo = await logSession(req, user.rows[0].id);
 
         // Generate Token WITH sessionId included
-        const token = jwt.sign({ id: user.rows[0].id, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+        const token = jwt.sign({ id: user.rows[0].id, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
         // If NOT verified, send a fresh code so they can verify immediately
         if (!isVerified) {
@@ -386,7 +386,7 @@ const googleAuth = async (req, res) => {
         // Log session
         const sessionInfo = await logSession(req, userId);
 
-        const appToken = jwt.sign({ id: userId, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+        const appToken = jwt.sign({ id: userId, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
         // Device Verification logic for Google Auth
         if (!sessionInfo.isVerified) {
@@ -705,7 +705,7 @@ const verify2FA = async (req, res) => {
         const sessionInfo = await logSession(req, userId);
 
         // Generate final token
-        const token = jwt.sign({ id: userId, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+        const token = jwt.sign({ id: userId, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
         // If NOT verified, send a fresh code so they can verify immediately
         if (!isVerified) {

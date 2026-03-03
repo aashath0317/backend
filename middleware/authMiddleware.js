@@ -16,6 +16,19 @@ const protect = (req, res, next) => {
             // Add user ID to request object
             req.user = { id: decoded.id, sessionId: decoded.sessionId };
 
+            // Check token age and refresh if > 24 hours (86400 seconds)
+            const now = Math.floor(Date.now() / 1000);
+            if (decoded.iat && (now - decoded.iat) > 86400) {
+                const refreshedToken = jwt.sign(
+                    { id: decoded.id, sessionId: decoded.sessionId },
+                    process.env.JWT_SECRET,
+                    { expiresIn: '7d' }
+                );
+                // Expose header so frontend can read it
+                res.setHeader('Access-Control-Expose-Headers', 'x-new-token');
+                res.setHeader('x-new-token', refreshedToken);
+            }
+
             next();
         } catch (error) {
             console.error(error);
@@ -60,6 +73,19 @@ const protectVerified = async (req, res, next) => {
 
             // Add user ID and session to request object
             req.user = { id: decoded.id, sessionId: decoded.sessionId };
+
+            // Check token age and refresh if > 24 hours (86400 seconds)
+            const now = Math.floor(Date.now() / 1000);
+            if (decoded.iat && (now - decoded.iat) > 86400) {
+                const refreshedToken = jwt.sign(
+                    { id: decoded.id, sessionId: decoded.sessionId },
+                    process.env.JWT_SECRET,
+                    { expiresIn: '7d' }
+                );
+                // Expose header so frontend can read it
+                res.setHeader('Access-Control-Expose-Headers', 'x-new-token');
+                res.setHeader('x-new-token', refreshedToken);
+            }
 
             next();
         } catch (error) {

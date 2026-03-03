@@ -61,6 +61,11 @@ const {
     disable2FA
 } = require('../controllers/userController');
 
+const {
+    getNotifications,
+    markNotificationAsRead
+} = require('../controllers/notificationController');
+
 const { protect, protectVerified } = require('../middleware/authMiddleware');
 const { changePassword } = require('../controllers/authController');
 
@@ -71,6 +76,10 @@ router.post('/change-password', protectVerified, changePassword);
 router.post('/profile/avatar', protectVerified, upload.single('avatar'), uploadAvatar);
 router.get('/sessions', protect, getActiveSessions); // <--- NEW
 router.delete('/sessions/:id', protect, revokeSession); // <--- NEW
+
+// --- Notifications ---
+router.get('/notifications', protect, getNotifications);
+router.put('/notifications/:id/read', protect, markNotificationAsRead);
 
 // --- 2FA Management Routes ---
 router.get('/2fa/generate', protectVerified, generate2FA);

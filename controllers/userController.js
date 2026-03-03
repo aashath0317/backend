@@ -9,6 +9,7 @@ const speakeasy = require('speakeasy');
 const QRCode = require('qrcode');
 const { encrypt, decrypt } = require('../utils/encryption');
 const { getPublicExchange, getAuthenticatedExchange, invalidateUserExchange } = require('../utils/exchangeCache');
+const { createUserNotification } = require('./notificationController');
 
 // --- GLOBAL VARIABLES ---
 const TRADING_ENGINE_URL = process.env.TRADING_ENGINE_URL || 'http://localhost:8000';
@@ -21,7 +22,7 @@ const BOT_SECRET = process.env.BOT_SECRET || 'my_super_secure_bot_secret_123';
 const getMe = async (req, res) => {
     try {
         // Query profile_complete column (will be added by migration)
-        const userQuery = await pool.query('SELECT id, email, full_name, country, phone_number, role, is_verified, profile_complete, language, timezone, avatar_url, preferences FROM users WHERE id = $1', [req.user.id]);
+        const userQuery = await pool.query('SELECT id, email, full_name, country, phone_number, role, is_verified, profile_complete, language, timezone, avatar_url, preferences, is_two_factor_enabled FROM users WHERE id = $1', [req.user.id]);
         if (userQuery.rows.length === 0) return res.status(404).json({ message: 'User not found' });
 
         const user = userQuery.rows[0];
@@ -1172,7 +1173,22 @@ const getDashboard = async (req, res) => {
                                 sandbox: mode === 'paper'
                             });
 
-                            const balanceData = await exchangeInstance.fetchBalance();
+                            let balanceData = {};
+                            try {
+                                balanceData = await exchangeInstance.fetchBalance();
+                            } catch (e) {
+                                console.error(`[getDashboard] CCXT Balance Error for ${exchangeId} (${mode}):`, e.message);
+                                if (e.message.toLowerCase().includes('auth') || e.message.toLowerCase().includes('invalid') || e.message.toLowerCase().includes('sign')) {
+                                    await createUserNotification(
+                                        req.user.id,
+                                        "API Key Error",
+                                        `Your connection to ${exData.exchange_name} failed due to authentication. Your API key might be expired or invalid. Please reconnect it in your Settings.`,
+                                        "error"
+                                    );
+                                }
+                                throw e; // Skip to next exchange
+                            }
+
                             const totalBal = balanceData.total || {};
                             const freeBal = balanceData.free || {};
 
@@ -1474,7 +1490,18 @@ const getPortfolio = async (req, res) => {
                 balanceData = await exchange.fetchBalance();
             } catch (e) {
                 console.error(`CCXT Balance Error (${mode}):`, e.message);
-                return res.json({ totalValue: 0, assets: [], error: "Failed to fetch balance from exchange." });
+
+                // If it's an authentication error (Invalid API key, expired, etc.)
+                if (e.message.toLowerCase().includes('auth') || e.message.toLowerCase().includes('invalid') || e.message.toLowerCase().includes('sign')) {
+                    await createUserNotification(
+                        req.user.id,
+                        "API Key Error",
+                        `Your connection to ${exchangeData.exchange_name} failed due to authentication. Your API key might be expired or invalid. Please reconnect it in your Settings.`,
+                        "error"
+                    );
+                }
+
+                return res.json({ totalValue: 0, assets: [], error: "Failed to fetch balance from exchange. Check API keys." });
             }
 
             // 2a. Fetch Real-Time Allocations from Trading Engine
