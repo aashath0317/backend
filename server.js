@@ -58,6 +58,7 @@ const userRoutes = require('./routes/userRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const blogRoutes = require('./routes/blogRoutes');
 const partnerRoutes = require('./routes/partnerRoutes');
+const tradeRoutes = require('./routes/tradeRoutes'); // [NEW] Trade
 // [NEW] Mock Exchange Route
 const mockExchangeRoutes = require('./routes/mockExchangeRoutes');
 const historicalDataRoutes = require('./routes/historicalDataRoutes');
@@ -85,6 +86,7 @@ app.use('/api/user', userRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/blogs', blogRoutes);
 app.use('/api/partner', partnerRoutes);
+app.use('/api/trade', tradeRoutes);
 
 // [NEW] Mount Mock Exchange (Simulated Binance API)
 app.use('/mock', mockExchangeRoutes);
