@@ -64,7 +64,8 @@ const {
 const {
     getNotifications,
     markNotificationAsRead,
-    markAllNotificationsAsRead
+    markAllNotificationsAsRead,
+    deleteNotification
 } = require('../controllers/notificationController');
 
 const { protect, protectVerified } = require('../middleware/authMiddleware');
@@ -82,6 +83,7 @@ router.delete('/sessions/:id', protect, revokeSession); // <--- NEW
 router.get('/notifications', protect, getNotifications);
 router.put('/notifications/mark-all-read', protect, markAllNotificationsAsRead);
 router.put('/notifications/:id/read', protect, markNotificationAsRead);
+router.delete('/notifications/:id', protect, deleteNotification);
 
 // --- 2FA Management Routes ---
 router.get('/2fa/generate', protectVerified, generate2FA);

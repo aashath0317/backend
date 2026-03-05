@@ -516,11 +516,29 @@ const createBot = async (req, res) => {
                 },
                 risk_management: configObj.risk_management || null
             });
-            console.log(`? Engine Started Bot ${newBot.rows[0].bot_id} in ${mode} mode`);
+            console.log(`🚀 Engine Started Bot ${newBot.rows[0].bot_id} in ${mode} mode`);
+
+            // Send success notification
+            await createUserNotification(
+                req.user.id,
+                "Bot Deployed Successfully",
+                `Your ${bot_name || 'Grid Bot'} has been deployed and the trading engine started.`,
+                "success"
+            );
+
         } catch (engineError) {
-            console.error(`? Engine Start Failed Details:`, engineError.response ? engineError.response.data : engineError.message);
-            console.error(`? Engine Start Stack:`, engineError.stack); // ADDED FOR DEBUGGING
+            console.error(`❌ Engine Start Failed Details:`, engineError.response ? engineError.response.data : engineError.message);
+            console.error(`❌ Engine Start Stack:`, engineError.stack); // ADDED FOR DEBUGGING
             await pool.query("UPDATE bots SET status = 'error' WHERE bot_id = $1", [newBot.rows[0].bot_id]);
+
+            // Send error notification
+            await createUserNotification(
+                req.user.id,
+                "Bot Engine Failed",
+                `The bot was saved, but the trading engine failed to start for ${bot_name || 'Grid Bot'}.`,
+                "error"
+            );
+
             return res.json({ ...newBot.rows[0], warning: "Bot saved but engine failed to start." });
         }
 
@@ -658,6 +676,15 @@ const toggleBot = async (req, res) => {
                 } catch (e) { console.error("Engine Resume Error:", e.message); }
             }
         }
+
+        // Send notification
+        await createUserNotification(
+            req.user.id,
+            newStatus === 'active' ? "Bot Resumed" : "Bot Paused",
+            `Your bot '${bot.bot_name}' has been successfully ${newStatus === 'active' ? 'resumed' : 'paused'}.`,
+            "info"
+        );
+
         res.json({ message: `Bot ${newStatus}`, status: newStatus });
     } catch (err) { console.error(err.message); res.status(500).send('Server Error'); }
 };
@@ -760,6 +787,14 @@ const updateBot = async (req, res) => {
             }
         }
 
+        // Send Notification
+        await createUserNotification(
+            req.user.id,
+            "Bot Updated",
+            `Settings for your bot '${updatedBot.rows[0].bot_name}' have been saved.`,
+            "info"
+        );
+
         res.json(updatedBot.rows[0]);
     } catch (err) { console.error(err.message); res.status(500).send('Server Error'); }
 };
@@ -809,6 +844,14 @@ const deleteBot = async (req, res) => {
 
         const result = await pool.query('DELETE FROM bots WHERE bot_id = $1 AND user_id = $2 RETURNING *', [id, req.user.id]);
         if (result.rows.length === 0) return res.status(404).json({ message: 'Bot not found' });
+
+        await createUserNotification(
+            req.user.id,
+            "Bot Deleted",
+            `Your bot '${result.rows[0].bot_name}' has been permanently deleted.`,
+            "warning"
+        );
+
         res.json({ message: 'Bot removed' });
     } catch (err) { console.error(err.message); res.status(500).send('Server Error'); }
 };
@@ -1969,7 +2012,36 @@ const resumeActiveBots = async () => {
     } catch (err) { console.error("Auto-Resume Error:", err.message); }
 };
 
-const getAvailableBots = async (req, res) => { try { const r = await pool.query(`SELECT * FROM bots JOIN users ON bots.user_id = users.id WHERE users.role = 'admin'`); res.json(r.rows); } catch (e) { res.status(500).send('Error'); } };
+const getAvailableBots = async (req, res) => {
+    try {
+        const r = await pool.query(`SELECT * FROM bots JOIN users ON bots.user_id = users.id WHERE users.role = 'admin'`);
+        let bots = r.rows;
+
+        // If no admin bots exist in database, provide standard defaults
+        if (bots.length === 0) {
+            bots = [
+                {
+                    bot_id: 'sys-grid-1',
+                    bot_name: 'Grid Bot',
+                    bot_type: 'GRID',
+                    description: 'Automated Grid trading strategy for sideways markets.',
+                    icon_url: ''
+                },
+                {
+                    bot_id: 'sys-dca-1',
+                    bot_name: 'DCA Bot',
+                    bot_type: 'DCA',
+                    description: 'Automated DCA trading strategy for long-term accumulation.',
+                    icon_url: ''
+                }
+            ];
+        }
+
+        res.json(bots);
+    } catch (e) {
+        res.status(500).send('Error');
+    }
+};
 const executeTradeSignal = async (req, res) => { res.status(200).json({ message: "Legacy endpoint" }); };
 
 const runBacktest = async (req, res) => {

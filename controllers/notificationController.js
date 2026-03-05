@@ -60,6 +60,33 @@ const markNotificationAsRead = async (req, res) => {
     }
 };
 
+// @desc    Delete a personal notification
+// @route   DELETE /api/user/notifications/:id
+// @access  Private
+const deleteNotification = async (req, res) => {
+    try {
+        const notificationId = req.params.id;
+        const userId = req.user.id;
+
+        const query = `
+            DELETE FROM notifications 
+            WHERE id = $1 AND user_id = $2
+            RETURNING *
+        `;
+
+        const { rows } = await db.query(query, [notificationId, userId]);
+
+        if (rows.length === 0) {
+            return res.status(404).json({ error: 'Notification not found or unauthorized' });
+        }
+
+        res.json({ message: 'Notification deleted successfully' });
+    } catch (err) {
+        console.error('Error in deleteNotification:', err);
+        res.status(500).json({ error: 'Server error deleting notification' });
+    }
+};
+
 // @desc    Mark all personal notifications as read
 // @route   PUT /api/user/notifications/mark-all-read
 // @access  Private
@@ -132,5 +159,6 @@ module.exports = {
     markNotificationAsRead,
     markAllNotificationsAsRead,
     broadcastNotification,
-    createUserNotification
+    createUserNotification,
+    deleteNotification
 };
