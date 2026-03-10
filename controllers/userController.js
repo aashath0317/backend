@@ -2014,28 +2014,22 @@ const resumeActiveBots = async () => {
 
 const getAvailableBots = async (req, res) => {
     try {
-        const r = await pool.query(`SELECT * FROM bots JOIN users ON bots.user_id = users.id WHERE users.role = 'admin'`);
-        let bots = r.rows;
-
-        // If no admin bots exist in database, provide standard defaults
-        if (bots.length === 0) {
-            bots = [
-                {
-                    bot_id: 'sys-grid-1',
-                    bot_name: 'Grid Bot',
-                    bot_type: 'GRID',
-                    description: 'Automated Grid trading strategy for sideways markets.',
-                    icon_url: ''
-                },
-                {
-                    bot_id: 'sys-dca-1',
-                    bot_name: 'DCA Bot',
-                    bot_type: 'DCA',
-                    description: 'Automated DCA trading strategy for long-term accumulation.',
-                    icon_url: ''
-                }
-            ];
-        }
+        const bots = [
+            {
+                bot_id: 'sys-grid-1',
+                bot_name: 'Grid Bot',
+                bot_type: 'GRID',
+                description: 'Automated GRID trading strategy.',
+                icon_url: ''
+            },
+            {
+                bot_id: 'sys-dca-1',
+                bot_name: 'DCA Bot',
+                bot_type: 'DCA',
+                description: 'Automated DCA trading strategy for long-term accumulation.',
+                icon_url: ''
+            }
+        ];
 
         res.json(bots);
     } catch (e) {

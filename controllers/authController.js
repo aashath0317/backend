@@ -245,20 +245,20 @@ const login = async (req, res) => {
             return res.status(400).json({ message: 'Invalid Credentials' });
         }
 
+        // Log session FIRST to determine if this is a remembered device
+        const sessionInfo = await logSession(req, user.rows[0].id);
+
         // Check if 2FA is enabled
         const is2FAEnabled = user.rows[0].is_two_factor_enabled;
 
-        // If 2FA is enabled, issue a temporary token and prompt for code
-        if (is2FAEnabled) {
+        // If 2FA is enabled AND this is NOT a remembered device, prompt for 2FA
+        if (is2FAEnabled && !sessionInfo.isVerified) {
             const tempToken = jwt.sign({ tempId: user.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '10m' });
             return res.json({ requires2FA: true, tempToken });
         }
 
         // Check if verified
         const isVerified = user.rows[0].is_verified;
-
-        // Log session to determine if this is a new device or existing
-        const sessionInfo = await logSession(req, user.rows[0].id);
 
         // Generate Token WITH sessionId included
         const token = jwt.sign({ id: user.rows[0].id, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '7d' });
@@ -277,9 +277,10 @@ const login = async (req, res) => {
         } else if (!sessionInfo.isVerified) {
             // Already verified, but this is a NEW DEVICE -> send device verification code
             const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
-            // We temporarily recycle `verification_token` and `is_verified` state for this check? 
-            // Or we just set verification_token and require them to verify it.
-            await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationCode, user.rows[0].id]);
+            await pool.query(
+                'UPDATE user_sessions SET verification_code = $1, verification_expires_at = NOW() + INTERVAL \'15 minutes\' WHERE id = $2',
+                [verificationCode, sessionInfo.sessionId]
+            );
 
             try {
                 const name = user.rows[0].first_name || user.rows[0].slug || 'Trader';
@@ -289,7 +290,7 @@ const login = async (req, res) => {
             }
 
             return res.json({
-                token, // Return token so they can access the /verify-email endpoint
+                token,
                 requires_device_verification: true,
                 sessionId: sessionInfo.sessionId,
                 user: {
@@ -297,15 +298,14 @@ const login = async (req, res) => {
                     email: user.rows[0].email,
                     role: user.rows[0].role,
                     slug: user.rows[0].slug,
-                    is_verified: true // Technically they are email-verified, but we need device verification
+                    is_verified: true
                 }
             });
         }
 
-        // ? CRITICAL FIX: Send 'role' and 'is_verified' in the response
         res.json({
             token,
-            sessionId: sessionInfo.sessionId, // <--- NEW
+            sessionId: sessionInfo.sessionId,
             user: {
                 id: user.rows[0].id,
                 email: user.rows[0].email,
@@ -399,8 +399,10 @@ const googleAuth = async (req, res) => {
 
         // Device Verification logic for Google Auth
         if (!sessionInfo.isVerified) {
-            const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
-            await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationCode, userId]);
+            await pool.query(
+                'UPDATE user_sessions SET verification_code = $1, verification_expires_at = NOW() + INTERVAL \'15 minutes\' WHERE id = $2',
+                [verificationCode, sessionInfo.sessionId]
+            );
 
             try {
                 await sendDeviceVerificationEmail(email, verificationCode, sessionInfo, name || email);
@@ -557,47 +559,86 @@ const verifyEmail = async (req, res) => {
     const userId = req.user.id; // From Bearer Token
 
     try {
-        const user = await pool.query('SELECT full_name, slug, email, verification_token FROM users WHERE id = $1', [userId]);
+        const userRes = await pool.query('SELECT full_name, slug, email, verification_token, is_verified FROM users WHERE id = $1', [userId]);
 
-        if (user.rows.length === 0) {
+        if (userRes.rows.length === 0) {
             return res.status(404).json({ message: 'User not found' });
         }
 
-        // Compare stored code
-        // Note: verification_token column is holding the OTP code now
-        if (user.rows[0].verification_token !== code) {
-            return res.status(400).json({ message: 'Invalid verification code' });
-        }
+        const user = userRes.rows[0];
 
-        await pool.query('UPDATE users SET is_verified = TRUE, verification_token = NULL WHERE id = $1', [userId]);
-
-        // --- NEW: Send "New Login Detected" email and verify session ---
-        // Find the most recent unverified session for this user and mark it verified
-        const sessionRes = await pool.query(
-            `UPDATE user_sessions 
-             SET is_verified = TRUE 
-             WHERE id = (
-                 SELECT id FROM user_sessions 
-                 WHERE user_id = $1 AND is_active = true AND is_verified = false 
-                 ORDER BY created_at DESC LIMIT 1
-             )
-             RETURNING ip_address, browser, os, device_type`,
+        // Check if there's a pending device verification session
+        const pendingSessionRes = await pool.query(
+            `SELECT id, verification_code, verification_expires_at, ip_address, browser, os, device_type 
+             FROM user_sessions 
+             WHERE user_id = $1 AND is_active = true AND is_verified = false 
+             ORDER BY created_at DESC LIMIT 1`,
             [userId]
         );
 
-        if (sessionRes.rows.length > 0) {
-            const session = sessionRes.rows[0];
-            const name = user.rows[0].full_name || user.rows[0].slug || 'Trader';
-            const deviceString = `${session.os} - ${session.browser} (${session.device_type})`;
+        const pendingSession = pendingSessionRes.rows.length > 0 ? pendingSessionRes.rows[0] : null;
+
+        let isCodeValid = false;
+
+        // Compare stored code
+        // Note: verification_token column is holding the OTP code now
+        if (!user.is_verified) {
+            // Main email verification flow
+            if (user.verification_token === code) {
+                isCodeValid = true;
+                await pool.query('UPDATE users SET is_verified = TRUE, verification_token = NULL WHERE id = $1', [userId]);
+            }
+        }
+
+        if (!isCodeValid && pendingSession) {
+            // Device verification flow
+            const expiresAt = new Date(pendingSession.verification_expires_at);
+            if (pendingSession.verification_code === code && expiresAt > new Date()) {
+                isCodeValid = true;
+            } else if (pendingSession.verification_code === code && expiresAt <= new Date()) {
+                return res.status(400).json({ message: 'Verification code expired' });
+            }
+        }
+
+        // Fallback: if no pending session found by generic query, try the specific session from JWT
+        if (!isCodeValid && !pendingSession && req.user.sessionId) {
+            const jwtSessionRes = await pool.query(
+                `SELECT id, verification_code, verification_expires_at FROM user_sessions WHERE id = $1`,
+                [req.user.sessionId]
+            );
+            if (jwtSessionRes.rows.length > 0) {
+                const jwtSession = jwtSessionRes.rows[0];
+                const expiresAt = new Date(jwtSession.verification_expires_at);
+                if (jwtSession.verification_code === code && expiresAt > new Date()) {
+                    isCodeValid = true;
+                    pendingSession = jwtSession;
+                }
+            }
+        }
+
+        if (!isCodeValid) {
+            return res.status(400).json({ message: 'Invalid verification code' });
+        }
+
+
+        // Mark the session verified if there is one
+        if (pendingSession) {
+            await pool.query(
+                `UPDATE user_sessions SET is_verified = TRUE, verification_code = NULL, verification_expires_at = NULL WHERE id = $1`,
+                [pendingSession.id]
+            );
+
+            const name = user.full_name || user.slug || 'Trader';
+            const deviceString = `${pendingSession.os} - ${pendingSession.browser} (${pendingSession.device_type})`;
 
             const location = 'Unknown Location';
             const timeString = new Date().toLocaleString();
 
-            const loginHtml = getNewLoginEmailHtml(name, deviceString, location, timeString, session.ip_address);
+            const loginHtml = getNewLoginEmailHtml(name, deviceString, location, timeString, pendingSession.ip_address);
 
             try {
                 await sendEmail({
-                    email: user.rows[0].email,
+                    email: user.email,
                     subject: 'New Login Detected - Fydblock',
                     message: loginHtml
                 });
@@ -617,21 +658,42 @@ const verifyEmail = async (req, res) => {
 const resendVerificationCode = async (req, res) => {
     const userId = req.user.id;
     try {
-        const user = await pool.query('SELECT email, full_name, slug FROM users WHERE id = $1', [userId]);
+        const user = await pool.query('SELECT email, full_name, slug, is_verified FROM users WHERE id = $1', [userId]);
         if (user.rows.length === 0) return res.status(404).json({ message: 'User not found' });
 
-        const { email, full_name, slug } = user.rows[0];
+        const { email, full_name, slug, is_verified } = user.rows[0];
         // Use full_name or slug or just 'Trader' for name
         const name = full_name || slug || 'Trader';
 
         // Generate New Code
         const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
 
-        // Update DB
-        await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationCode, userId]);
+        if (!is_verified) {
+            // Update DB for account verification
+            await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationCode, userId]);
+            // Send Email
+            await sendVerificationEmail(email, verificationCode, name);
+        } else {
+            // Device verification resend
+            const pendingSessionRes = await pool.query(
+                `SELECT id, ip_address, browser, os, device_type 
+                 FROM user_sessions 
+                 WHERE user_id = $1 AND is_active = true AND is_verified = false 
+                 ORDER BY created_at DESC LIMIT 1`,
+                [userId]
+            );
 
-        // Send Email
-        await sendVerificationEmail(email, verificationCode, name);
+            if (pendingSessionRes.rows.length > 0) {
+                const pendingSession = pendingSessionRes.rows[0];
+                await pool.query(
+                    'UPDATE user_sessions SET verification_code = $1, verification_expires_at = NOW() + INTERVAL \'15 minutes\' WHERE id = $2',
+                    [verificationCode, pendingSession.id]
+                );
+                await sendDeviceVerificationEmail(email, verificationCode, pendingSession, name);
+            } else {
+                return res.status(400).json({ message: 'No pending verification required' });
+            }
+        }
 
         res.json({ message: 'Verification code sent successfully' });
     } catch (err) {

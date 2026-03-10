@@ -1,6 +1,7 @@
 {
     "ignore": [
         "logs/*",
-        "logs/"
+        "logs/",
+        "public/uploads/*"
     ]
 }
