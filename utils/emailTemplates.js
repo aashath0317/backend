@@ -5,13 +5,13 @@ const getBaseEmailHtml = (content) => {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light dark">
-  <meta name="supported-color-schemes" content="light dark">
+  <meta name="color-scheme" content="dark">
+  <meta name="supported-color-schemes" content="dark">
   <title>Fydblock Notification</title>
   <style>
     :root {
-      color-scheme: light dark;
-      supported-color-schemes: light dark;
+      color-scheme: dark;
+      supported-color-schemes: dark;
     }
     body {
       margin: 0;
@@ -170,10 +170,6 @@ const getBaseEmailHtml = (content) => {
        </div>
       ${content}
       
-      <p style="text-align: center; font-size: 12px; color: #888; margin-top: 30px;">
-        Need help? Watch our <a href="#" style="color: #00FF9D;">5-minute tutorial video</a> or reply to this email.
-      </p>
-      
       <div class="footer">
         <div class="social-links">
            <!-- Placeholder Icons -->
@@ -181,14 +177,11 @@ const getBaseEmailHtml = (content) => {
         </div>
         
         <p>
-          &copy; 2025 Fydblock Pvt Ltd.<br>
-          Reg nr. 57541<br>
-          License nr. 59990<br>
-          Address: Building A1, Dubai Digital Park, Dubai Silicon Oasis, Dubai, United Arab Emirates
+          &copy; 2025 Fydblock Pvt Ltd.
         </p>
         
         <div class="footer-links">
-          <a href="#">Unsubscribe</a> | <a href="#">Privacy Policy</a> | <a href="#">Support</a>
+          <a href="#">Unsubscribe (Newsletter Only)</a> | <a href="https://www.fydblock.com/privacy_policy">Privacy Policy</a> | <a href="https://www.fydblock.com/contact">Support</a>
         </div>
         <div style="margin-top: 15px; font-size: 10px; color: #444;">
             Ref: ${new Date().getTime().toString(36)}

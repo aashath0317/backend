@@ -41,6 +41,7 @@ const {
     getPortfolio,
     getUserBots,
     getMarketData,
+    getMarketLimits,
     getMarketTickers,
     getMarketCandles,
     getBacktests,
@@ -120,6 +121,7 @@ router.post('/feedback/:id/replies', protectVerified, upload.single('attachment'
 
 // --- Terminal / Live Market Data (Public) ---
 router.get('/market-data', getMarketData);
+router.get('/market-limits', getMarketLimits);
 router.get('/market-tickers', getMarketTickers);
 router.get('/market-candles', getMarketCandles);
 router.get('/market-coins', getMarketCoins); // <--- NEW Paginated Market Route

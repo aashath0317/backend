@@ -1899,6 +1899,53 @@ const getMarketData = async (req, res) => {
     } catch (err) { res.status(500).json({ message: 'Failed to fetch market data' }); }
 };
 
+const getMarketLimits = async (req, res) => {
+    const { exchange: exchangeId, symbol } = req.query;
+    if (!exchangeId || !symbol) return res.status(400).json({ message: 'Missing exchange or symbol parameter' });
+
+    // MOCK SUPPORT
+    if (exchangeId.toLowerCase() === 'mock') {
+        return res.json({
+            symbol,
+            minAmount: 0.001,
+            minCost: 1,
+            minNotional: 1,
+            amountPrecision: 6,
+            pricePrecision: 2
+        });
+    }
+
+    try {
+        const exchange = getPublicExchange(exchangeId);
+        await exchange.loadMarkets();
+
+        const market = exchange.markets[symbol];
+        if (!market) {
+            return res.status(404).json({ message: `Market ${symbol} not found on ${exchangeId}` });
+        }
+
+        const limits = market.limits || {};
+        const precision = market.precision || {};
+
+        const minAmount = limits.amount?.min || 0;
+        const minCost = limits.cost?.min || 0;
+        // Use minCost as the notional minimum; fallback to a safe default of 6.06 USDT
+        const minNotional = minCost > 0 ? minCost : 6.06;
+
+        res.json({
+            symbol,
+            minAmount,
+            minCost,
+            minNotional,
+            amountPrecision: precision.amount ?? 8,
+            pricePrecision: precision.price ?? 8
+        });
+    } catch (err) {
+        console.error(`Market limits fetch error for ${symbol} on ${exchangeId}:`, err.message);
+        res.status(500).json({ message: 'Failed to fetch market limits' });
+    }
+};
+
 const getMarketTickers = async (req, res) => {
     const { exchange: exchangeId, symbols } = req.query;
     if (!exchangeId || !symbols) return res.status(400).json({ message: 'Missing parameters' });
@@ -2395,6 +2442,7 @@ module.exports = {
     getPortfolio,
     getUserBots,
     getMarketData,
+    getMarketLimits,
     getMarketTickers,
     getMarketCandles,
     executeTradeSignal,
