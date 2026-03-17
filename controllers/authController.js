@@ -386,19 +386,21 @@ const googleAuth = async (req, res) => {
             // is2FAEnabled remains false for new users
         }
 
-        // If 2FA is enabled, issue a temporary token and prompt for code
-        if (is2FAEnabled) {
+        // Log session FIRST to determine if this is a remembered device
+        const sessionInfo = await logSession(req, userId);
+
+        // If 2FA is enabled AND this is NOT a remembered device, prompt for 2FA
+        if (is2FAEnabled && !sessionInfo.isVerified) {
             const tempToken = jwt.sign({ tempId: userId }, process.env.JWT_SECRET, { expiresIn: '10m' });
             return res.json({ requires2FA: true, tempToken });
         }
-
-        // Log session
-        const sessionInfo = await logSession(req, userId);
 
         const appToken = jwt.sign({ id: userId, sessionId: sessionInfo.sessionId }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
         // Device Verification logic for Google Auth
         if (!sessionInfo.isVerified) {
+            const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
+            
             await pool.query(
                 'UPDATE user_sessions SET verification_code = $1, verification_expires_at = NOW() + INTERVAL \'15 minutes\' WHERE id = $2',
                 [verificationCode, sessionInfo.sessionId]

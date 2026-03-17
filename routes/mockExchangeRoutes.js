@@ -210,8 +210,20 @@ router.post('/order', (req, res) => {
     if (!quantity || isNaN(parseFloat(quantity))) {
         return res.status(400).json({ error: "Invalid quantity" });
     }
-    if (price && isNaN(parseFloat(price))) {
+    
+    // Safety check for python string 'None'
+    const isPriceProvided = price !== undefined && price !== null && price !== 'None';
+    
+    if (isPriceProvided && isNaN(parseFloat(price))) {
         return res.status(400).json({ error: "Invalid price" });
+    }
+    
+    // [NEW] Binance MIN_NOTIONAL check
+    const execPrice = isPriceProvided ? parseFloat(price) : exchangeState.price;
+    const notional = parseFloat(quantity) * execPrice;
+    if (notional < 5) {
+        console.log(`[MockExchange] MIN_NOTIONAL failure: Order value $${notional.toFixed(4)} < $5`);
+        return res.status(400).json({ code: -1013, msg: "Filter failure: MIN_NOTIONAL" });
     }
 
     const newOrder = {
@@ -333,7 +345,11 @@ router.post('/api/v3/order', (req, res) => {
     // ccxt usually sends POST body.
 
     const qty = parseFloat(quantity || req.query.quantity);
-    const orderPrice = parseFloat(price || req.query.price || exchangeState.price);
+    
+    const rawPrice = price || req.query.price;
+    const isRawPriceProvided = rawPrice !== undefined && rawPrice !== null && rawPrice !== 'None';
+    const orderPrice = isRawPriceProvided ? parseFloat(rawPrice) : exchangeState.price;
+
     const orderSide = (side || req.query.side).toUpperCase();
     const orderType = (type || req.query.type).toUpperCase();
     const clOrdId = newClientOrderId || req.query.newClientOrderId;
@@ -343,8 +359,15 @@ router.post('/api/v3/order', (req, res) => {
     if (isNaN(qty) || qty <= 0) {
         return res.status(400).json({ code: -1100, msg: "Illegal characters found in parameter 'quantity'." });
     }
-    if (isNaN(orderPrice) || orderPrice < 0) {
+    if (isRawPriceProvided && (isNaN(orderPrice) || orderPrice < 0)) {
         return res.status(400).json({ code: -1100, msg: "Illegal characters found in parameter 'price'." });
+    }
+
+    // [NEW] Binance MIN_NOTIONAL check
+    const notional = qty * orderPrice;
+    if (notional < 5) {
+        console.log(`[MockExchange] MIN_NOTIONAL failure: Order value $${notional.toFixed(4)} < $5`);
+        return res.status(400).json({ code: -1013, msg: "Filter failure: MIN_NOTIONAL" });
     }
 
     console.log(`[MockExchange] New Order: ${orderSide} ${qty} @ ${orderPrice} (${orderType})`);

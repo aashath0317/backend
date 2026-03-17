@@ -61,6 +61,7 @@ const partnerRoutes = require('./routes/partnerRoutes');
 const tradeRoutes = require('./routes/tradeRoutes'); // [NEW] Trade
 // [NEW] Mock Exchange Route
 const mockExchangeRoutes = require('./routes/mockExchangeRoutes');
+const backtestExchangeRoutes = require('./routes/backtestExchangeRoutes');
 const historicalDataRoutes = require('./routes/historicalDataRoutes');
 const waitlistRoutes = require('./routes/waitlistRoutes'); // [NEW] Waitlist
 const sendEmail = require('./utils/sendEmail');
@@ -90,6 +91,7 @@ app.use('/api/trade', tradeRoutes);
 
 // [NEW] Mount Mock Exchange (Simulated Binance API)
 app.use('/mock', mockExchangeRoutes);
+app.use('/backtest', backtestExchangeRoutes);
 app.use('/api/historical', historicalDataRoutes);
 app.use('/api/waitlist', waitlistRoutes); // [NEW]
 
@@ -286,7 +288,7 @@ const startServer = async () => {
     });
 
     // [NEW] WebSocket Server for Mock Exchange
-    const wss = new WebSocketServer({ server, path: '/ws/mock' });
+    const wss = new WebSocketServer({ noServer: true });
 
     wss.on('connection', (ws) => {
         console.log('[MockWS] Client connected');
@@ -309,6 +311,46 @@ const startServer = async () => {
                 client.send(JSON.stringify(data));
             }
         });
+    });
+
+    // [NEW] WebSocket Server for Backtest Engine
+    const wssBacktest = new WebSocketServer({ noServer: true });
+
+    wssBacktest.on('connection', (ws) => {
+        console.log('[BacktestWS] Client connected');
+        ws.send(JSON.stringify({ type: 'welcome', message: 'Connected to Backtest Engine Stream' }));
+
+        if (backtestExchangeRoutes.handleConnection) {
+            backtestExchangeRoutes.handleConnection(ws);
+        }
+
+        ws.on('close', () => console.log('[BacktestWS] Client disconnected'));
+    });
+
+    backtestExchangeRoutes.setBroadcastFn((data) => {
+        wssBacktest.clients.forEach(client => {
+            if (client.readyState === 1) {
+                client.send(JSON.stringify(data));
+            }
+        });
+    });
+
+    // Manually handle WebSocket upgrades
+    server.on('upgrade', (request, socket, head) => {
+        const pathname = request.url.split('?')[0];
+
+        if (pathname === '/ws/mock') {
+            wss.handleUpgrade(request, socket, head, (ws) => {
+                wss.emit('connection', ws, request);
+            });
+        } else if (pathname === '/ws/backtest') {
+            wssBacktest.handleUpgrade(request, socket, head, (ws) => {
+                wssBacktest.emit('connection', ws, request);
+            });
+        } else {
+            console.error(`[WS Upgrade] Rejected connection to: ${pathname}`);
+            socket.destroy();
+        }
     });
 
     // Setup graceful shutdown handlers after server is created
