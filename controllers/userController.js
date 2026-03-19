@@ -2118,6 +2118,44 @@ const runBacktest = async (req, res) => {
         });
     }
 };
+
+const fastBacktest = async (req, res) => {
+    try {
+        console.log("🚀 Sending Fast Backtest Request to Engine");
+        const engineUrl = process.env.TRADING_ENGINE_URL || 'http://localhost:8000';
+
+        // Use stream mode so we pipe the Python StreamingResponse directly through
+        const engineResponse = await axios.post(`${engineUrl}/fast-backtest`, req.body, {
+            responseType: 'stream',
+            timeout: 300000 // 5 minute timeout for long backtests
+        });
+
+        // Set streaming headers to prevent buffering at every layer
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no'); // Disable nginx buffering
+        res.flushHeaders();
+
+        // Pipe the Python engine stream directly to the client
+        engineResponse.data.pipe(res);
+
+        // Handle stream errors
+        engineResponse.data.on('error', (err) => {
+            console.error("❌ Fast Backtest stream error:", err.message);
+            if (!res.headersSent) {
+                res.status(500).json({ status: 'error', message: err.message });
+            }
+        });
+
+    } catch (err) {
+        console.error("❌ Fast Backtest Failed:", err.message);
+        const errorMessage = err.response?.data?.detail || err.response?.data?.message || err.message;
+        if (!res.headersSent) {
+            res.status(500).json({ status: 'error', message: errorMessage });
+        }
+    }
+};
 // --- Proxy to Python Engine for Candles ---
 const getMarketCandles = async (req, res) => {
     try {
@@ -2448,6 +2486,7 @@ module.exports = {
     executeTradeSignal,
     recordBotTrade,
     runBacktest,
+    fastBacktest,
     getBacktests,
     saveBacktest,
     getSupportedExchanges,

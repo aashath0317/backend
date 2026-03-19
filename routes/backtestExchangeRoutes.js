@@ -9,10 +9,8 @@ const axios = require('axios');
 let exchangeState = {
     price: 100.00,
     balances: {
-        'USDT': { free: 100000.0, locked: 0.0, total: 100000.0 },
-        'BTC': { free: 100.0, locked: 0.0, total: 100.0 },
-        'ETH': { free: 1000.0, locked: 0.0, total: 1000.0 },
-        'MOCK': { free: 10000.0, locked: 0.0, total: 10000.0 }
+        'USDT': { free: 0.0, locked: 0.0, total: 0.0 },
+        'BTC': { free: 0.0, locked: 0.0, total: 0.0 }
     },
     orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
     trades: [], // [NEW] Track recent trades
@@ -74,10 +72,29 @@ const startAutoMovement = async (config = {}) => {
         // Set initial price to first candle close so we can place grid orders correctly
         exchangeState.price = parseFloat(exchangeState.historicalCandles[0][4]);
 
+        // Initialize Dynamic Balances
+        let baseAss = exchangeState.backtestConfig.symbol.replace("USDT", "");
+        let quoteAss = "USDT";
+        if (exchangeState.backtestConfig.symbol.includes('/')) {
+            [baseAss, quoteAss] = exchangeState.backtestConfig.symbol.split('/');
+        } else if (exchangeState.backtestConfig.symbol.includes('-')) {
+            [baseAss, quoteAss] = exchangeState.backtestConfig.symbol.split('-');
+        }
+        
+        exchangeState.balances = {
+             [quoteAss]: { free: 0, locked: 0, total: 0 },
+             [baseAss]: { free: 0, locked: 0, total: 0 }
+        };
+
         // [NEW] Grid Bot Initialization
         if (config.bot && config.bot.botType === 'grid') {
             const botConfig = config.bot.config;
             const isAuto = config.bot.setupMode === 'default';
+
+            // Set investment for the mock exchange simulation wallet
+            exchangeState.balances[quoteAss].free = parseFloat(botConfig.investment) || 1000;
+            exchangeState.balances[quoteAss].total = exchangeState.balances[quoteAss].free;
+
             
             // Auto Mode: 5% up, 25% down from start price
             const up = isAuto ? exchangeState.price * 1.05 : parseFloat(botConfig.upperPrice);
@@ -109,10 +126,14 @@ const startAutoMovement = async (config = {}) => {
 
             // Call Python engine
             try {
-                axios.post('http://localhost:8000/start', pythonPayload).catch(e => console.error("GridBot Start Error:", e.message));
+                // Ensure any previous ephemeral bot is forcefully stopped first
+                await axios.delete('http://localhost:8000/bot/999999?liquidate=true').catch(() => {});
+                
+                // Now start the fresh one with the new investment setup
+                await axios.post('http://localhost:8000/start', pythonPayload);
                 console.log("[BacktestExchange] Spawned Python GridBot for backtest.");
             } catch (err) {
-                console.error("[BacktestExchange] Failed to spawn Python GridBot:", err.message);
+                console.error("[BacktestExchange] Failed to spawn Python GridBot:", err.response?.data || err.message);
             }
         }
 
@@ -129,12 +150,14 @@ const startAutoMovement = async (config = {}) => {
 
             const candle = exchangeState.historicalCandles[exchangeState.currentCandleIndex];
             // Candle format: [ openTime, open, high, low, close, volume, ... ]
-            const newPrice = parseFloat(candle[4]); // Use close price for tick
+            const hPrice = parseFloat(candle[2]);
+            const lPrice = parseFloat(candle[3]);
+            const cPrice = parseFloat(candle[4]); 
             
-            exchangeState.price = newPrice;
+            exchangeState.price = cPrice;
             
             // Match & Broadcast
-            matchOrders();
+            matchOrders(hPrice, lPrice);
             broadcastUpdate('price', exchangeState.price);
 
             // Broadcast candle update for frontend chart
@@ -174,6 +197,13 @@ const stopAutoMovement = () => {
     exchangeState.orders = [];
     exchangeState.trades = [];
 
+    // Reset balances to 0 when backtest concludes
+    exchangeState.balances = {
+        'USDT': { free: 0.0, locked: 0.0, total: 0.0 },
+        'BTC': { free: 0.0, locked: 0.0, total: 0.0 }
+    };
+    broadcastUpdate('balance', exchangeState.balances);
+
     console.log("[BacktestExchange] Backtest STOPPED");
     broadcastUpdate('status', { isAutoMoving: false, isPaused: false });
 };
@@ -205,10 +235,12 @@ const resumeAutoMovement = () => {
         }
 
         const candle = exchangeState.historicalCandles[exchangeState.currentCandleIndex];
+        const hPrice = parseFloat(candle[2]);
+        const lPrice = parseFloat(candle[3]);
         const newPrice = parseFloat(candle[4]);
         
         exchangeState.price = newPrice;
-        matchOrders();
+        matchOrders(hPrice, lPrice);
         broadcastUpdate('price', exchangeState.price);
 
         broadcastUpdate('candle', {
@@ -616,6 +648,9 @@ function fillOrder(order) {
             [baseAsset, quoteAsset] = order.symbol.split('/');
         } else if (order.symbol.includes('-')) {
             [baseAsset, quoteAsset] = order.symbol.split('-');
+        } else if (order.symbol.endsWith('USDT')) {
+            baseAsset = order.symbol.replace('USDT', '');
+            quoteAsset = 'USDT';
         }
     }
 
@@ -679,12 +714,12 @@ function fillOrder(order) {
         exchangeState.orders.push(order);
         console.log(`[MockExchange] Order ${oid} added to History (Fix).`);
     }
+    
+    // Broadcast explicit updated balances
+    broadcastUpdate('balance', exchangeState.balances);
 
     // [FIX] Broadcast the execution report (filled order) immediately
     broadcastUpdate('executionReport', order);
-
-    // [NEW] Broadcast Balance Update (for Simulation UI)
-    broadcastUpdate('balance', exchangeState.balances);
 
     // [NEW] Record & Broadcast Trade History (for Simulation UI Sync)
     const trade = {
@@ -700,9 +735,12 @@ function fillOrder(order) {
     broadcastUpdate('trades', exchangeState.trades);
 }
 
-function matchOrders() {
+function matchOrders(highPrice = null, lowPrice = null) {
     // Check all open limits
     const currentPrice = exchangeState.price;
+    const h = highPrice || currentPrice;
+    const l = lowPrice || currentPrice;
+
     let Matched = false;
 
     // We process a copy to allow splice
@@ -713,14 +751,17 @@ function matchOrders() {
         if (order.type !== 'LIMIT') return;
 
         let shouldFill = false;
-        if (order.side === 'BUY' && currentPrice <= parseFloat(order.price)) {
+        // A buy order fills if the market dips AT or BELOW the limit price
+        if (order.side === 'BUY' && l <= parseFloat(order.price)) {
             shouldFill = true;
-        } else if (order.side === 'SELL' && currentPrice >= parseFloat(order.price)) {
+        } 
+        // A sell order fills if the market jumps AT or ABOVE the limit price
+        else if (order.side === 'SELL' && h >= parseFloat(order.price)) {
             shouldFill = true;
         }
 
         if (shouldFill) {
-            console.log(`[MockExchange] Matched Order ${order.orderId || order.id} (${order.side} @ ${order.price}) vs Price ${currentPrice}`);
+            console.log(`[MockExchange] Matched Order ${order.orderId || order.id} (${order.side} @ ${order.price}) vs High/Low ${h}/${l}`);
             fillOrder(order);
             // Remove from open
             const idx = exchangeState.openOrders.indexOf(order);

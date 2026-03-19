@@ -47,6 +47,7 @@ const {
     getBacktests,
     saveBacktest,
     runBacktest,        // Sends request TO Python Engine
+    fastBacktest,       // Proxy for Fast Backtest
     executeTradeSignal, // Legacy signal handler
     recordBotTrade,      // <--- NEW: Receives trades FROM Python Engine
     getSupportedExchanges,
@@ -131,6 +132,7 @@ router.get('/market-top-gainers', getTopGainers); // <--- NEW Public Route
 router.get('/backtests', protectVerified, getBacktests);
 router.post('/backtest/save', protectVerified, saveBacktest);
 router.post('/backtest/run', protectVerified, runBacktest); // Calls Python Backtester
+router.post('/fast-backtest', protectVerified, fastBacktest); // Fast Backtesting endpoint
 
 // --- Python Engine Integration (Webhooks) ---
 // These routes are NOT protected by 'protect' (JWT) because they are called by the Python script.
