@@ -1309,13 +1309,14 @@ const getDashboard = async (req, res) => {
         }
 
         // --- FINAL RESPONSE ---
+        const intervalProfit = tfParam === 'all' ? totalBotProfit : todayProfit;
         res.json({
             stats: [
                 {
-                    title: "Total Bot Profit",
-                    value: `$${totalBotProfit.toFixed(2)}`,
-                    percentage: activeInvestment > 0 ? `+${((totalBotProfit / activeInvestment) * 100).toFixed(2)}%` : "0.00%",
-                    isPositive: true
+                    title: tfParam === 'all' ? "Total Bot Profit" : `${tfParam.toUpperCase()} Profit`,
+                    value: intervalProfit < 0 ? `-$${Math.abs(intervalProfit).toFixed(2)}` : `$${intervalProfit.toFixed(2)}`,
+                    percentage: activeInvestment > 0 ? `${intervalProfit >= 0 ? '+' : ''}${((intervalProfit / activeInvestment) * 100).toFixed(2)}%` : "0.00%",
+                    isPositive: intervalProfit >= 0
                 },
                 {
                     title: "30 Days PnL",
@@ -2465,6 +2466,84 @@ const disable2FA = async (req, res) => {
     }
 };
 
+// ============================================================
+// NEW: Get Single Bot Details
+// ============================================================
+const getBotDetails = async (req, res) => {
+    const botId = req.params.id;
+    const tradesLimit = req.query.trades_limit || 50;
+
+    try {
+        const botQuery = await pool.query(`
+            SELECT b.*, ue.exchange_name 
+            FROM bots b
+            LEFT JOIN user_exchanges ue ON b.exchange_connection_id = ue.exchange_id
+            WHERE b.bot_id = $1 AND b.user_id = $2 AND b.status != 'archived'
+        `, [botId, req.user.id]);
+
+        if (botQuery.rows.length === 0) {
+            return res.status(404).json({ message: 'Bot not found' });
+        }
+
+        const bot = botQuery.rows[0];
+        let config = typeof bot.config === 'string' ? JSON.parse(bot.config || '{}') : bot.config;
+
+        let holdings = { base: 0, quote: 0, free_base: 0, free_quote: 0, locked_base: 0, locked_quote: 0, reserve: 0 };
+        let open_orders = { buy: 0, sell: 0, total: 0 };
+        let recent_trades = [];
+        let sparkline = [];
+
+        try {
+            const statsRes = await axios.get(`${TRADING_ENGINE_URL}/bot/${botId}/stats`, {
+                params: { trades_limit: tradesLimit }
+            });
+            if (statsRes.data) {
+                if (statsRes.data.holdings) holdings = statsRes.data.holdings;
+                if (statsRes.data.open_orders) open_orders = statsRes.data.open_orders;
+                if (statsRes.data.recent_trades) recent_trades = statsRes.data.recent_trades;
+            }
+        } catch (e) {
+            console.error(`Error fetching stats for bot ${botId} from Engine:`, e.message);
+        }
+
+        try {
+            const sparkRes = await pool.query(
+                `SELECT total_profit, total_profit_coin FROM bot_snapshots 
+                 WHERE bot_id = $1 
+                 ORDER BY recorded_at DESC 
+                 LIMIT 168`,
+                [botId]
+            );
+            const profitMode = config.strategy?.profit_mode || config.profit_mode || config.profitMode || 'USDT_ONLY';
+            if (profitMode === 'COIN_ONLY') {
+                sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit_coin || 0)).reverse();
+            } else {
+                sparkline = sparkRes.rows.map(r => parseFloat(r.total_profit || 0)).reverse();
+            }
+        } catch (e) {
+            console.error(`Error fetching sparkline for bot ${botId}:`, e.message);
+        }
+
+        const enrichedBot = {
+            ...bot,
+            invested_capital: parseFloat(config.strategy?.investment || 0).toFixed(2),
+            total_profit: config.total_profit || (0).toFixed(2),
+            total_profit_coin: config.total_profit_coin || 0,
+            coin_symbol: config.coin_symbol || bot.quote_currency || '',
+            is_running: bot.status === 'running' || bot.status === 'active',
+            sparkline,
+            holdings,
+            open_orders,
+            recent_trades
+        };
+
+        res.json(enrichedBot);
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).send('Server Error');
+    }
+};
+
 module.exports = {
     getMe,
     updateProfile,
@@ -2501,5 +2580,6 @@ module.exports = {
     revokeSession,
     generate2FA,
     enable2FA,
-    disable2FA
+    disable2FA,
+    getBotDetails
 };

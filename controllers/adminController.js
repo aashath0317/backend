@@ -234,16 +234,95 @@ const getSystemLogs = async (req, res) => {
 
 // @desc Get Admin Bots (The critical function)
 const getAdminBots = async (req, res) => {
-    console.log("?? API HIT: Fetching bots from DATABASE..."); // Look for this in your terminal
+    console.log("📡 API HIT: Fetching bots from DATABASE...");
     try {
-        // This query asks the Database for bots. 
-        // If the DB is empty, this returns [] (empty list).
-        const bots = await pool.query('SELECT * FROM bots ORDER BY created_at DESC');
+        const bots = await pool.query(`
+            SELECT 
+                b.*,
+                u.email AS user_email,
+                u.full_name AS user_name,
+                u.id AS owner_id,
+                ue.exchange_name
+            FROM bots b
+            LEFT JOIN users u ON b.user_id = u.id
+            LEFT JOIN user_exchanges ue ON b.exchange_connection_id = ue.exchange_id
+            ORDER BY b.created_at DESC
+        `);
 
-        console.log(`? Found ${bots.rows.length} bots in database.`);
-        res.json(bots.rows);
+        // Enrich with parsed config
+        const enriched = bots.rows.map(bot => {
+            let config = {};
+            try {
+                config = typeof bot.config === 'string' ? JSON.parse(bot.config) : (bot.config || {});
+            } catch (e) { config = {}; }
+            return {
+                ...bot,
+                config,
+                invested_capital: parseFloat(config.strategy?.investment || 0).toFixed(2),
+                total_profit_display: parseFloat(config.total_profit || bot.total_profit || 0).toFixed(2),
+                mode: config.mode || 'live',
+                pair: config.pair || 'N/A'
+            };
+        });
+
+        console.log(`✅ Found ${enriched.length} bots in database.`);
+        res.json(enriched);
     } catch (err) {
-        console.error("? Database Error:", err.message);
+        console.error("❌ Database Error:", err.message);
+        res.status(500).send('Server Error');
+    }
+};
+
+// @desc Admin Toggle Bot (Stop/Start any bot without user_id constraint)
+const adminToggleBot = async (req, res) => {
+    const { id } = req.params;
+    try {
+        const botRes = await pool.query('SELECT * FROM bots WHERE bot_id = $1', [id]);
+        if (botRes.rows.length === 0) return res.status(404).json({ message: "Bot not found" });
+
+        const bot = botRes.rows[0];
+        const isActive = ['active', 'running', 'RUNNING'].includes(bot.status);
+        const newStatus = isActive ? 'paused' : 'active';
+
+        await pool.query("UPDATE bots SET status = $1 WHERE bot_id = $2", [newStatus, id]);
+
+        if (newStatus === 'paused') {
+            try {
+                const TRADING_ENGINE_URL = process.env.TRADING_ENGINE_URL || 'http://localhost:8000';
+                await axios.post(`${TRADING_ENGINE_URL}/stop/${id}?liquidate=true`, {});
+            } catch (e) {
+                console.error("[Admin] Engine Stop Error:", e.message);
+            }
+        }
+        // Note: Admin resume is NOT supported (requires exchange keys context).
+        // Admin can only STOP bots. Users must restart from their dashboard.
+
+        res.json({ message: `Bot ${newStatus}`, status: newStatus });
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).send('Server Error');
+    }
+};
+
+// @desc Admin Delete Bot (Delete any bot without user_id constraint)
+const adminDeleteBot = async (req, res) => {
+    const { id } = req.params;
+    try {
+        // 1. Stop in Engine
+        try {
+            const TRADING_ENGINE_URL = process.env.TRADING_ENGINE_URL || 'http://localhost:8000';
+            await axios.delete(`${TRADING_ENGINE_URL}/bot/${id}`, { params: { liquidate: true } });
+        } catch (e) {
+            console.error("[Admin] Engine Delete Error:", e.response ? e.response.data : e.message);
+        }
+
+        // 2. Delete from DB
+        const result = await pool.query('DELETE FROM bots WHERE bot_id = $1 RETURNING *', [id]);
+        if (result.rows.length === 0) return res.status(404).json({ message: 'Bot not found' });
+
+        res.json({ message: 'Bot deleted by admin' });
+    } catch (err) {
+        console.error(err.message);
         res.status(500).send('Server Error');
     }
 };
@@ -517,4 +596,4 @@ const approveSession = async (req, res) => {
     }
 };
 
-module.exports = { getOverview, getUsers, getUserDetails, getBotDetails, getAdminBots, deleteUser, updateUser, getSystemLogs, getUserSessions, approveSession };
+module.exports = { getOverview, getUsers, getUserDetails, getBotDetails, getAdminBots, adminToggleBot, adminDeleteBot, deleteUser, updateUser, getSystemLogs, getUserSessions, approveSession };

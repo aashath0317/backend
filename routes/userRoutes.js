@@ -60,7 +60,8 @@ const {
     revokeSession, // <--- NEW
     generate2FA,
     enable2FA,
-    disable2FA
+    disable2FA,
+    getBotDetails
 } = require('../controllers/userController');
 
 const {
@@ -102,6 +103,7 @@ router.get('/exchange/callback/:exchange', authExchangeCallback);
 
 // --- Bot Management ---
 router.get('/bots', protectVerified, getUserBots);              // Get User's Active Bots
+router.get('/bot/:id', protectVerified, getBotDetails);         // <--- NEW: Get Single Bot Details
 router.get('/available-bots', protectVerified, getAvailableBots); // Get System/Admin Bots
 router.post('/bot', protectVerified, createBot);                // Create New Bot
 router.put('/bot/:id', protectVerified, updateBot);             // Update/Configure Bot
