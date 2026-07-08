@@ -2544,11 +2544,31 @@ const getBotDetails = async (req, res) => {
     }
 };
 
+const createVisualBot = async (req, res) => {
+    try {
+        const { name, ...payload } = req.body;
+        
+        // Save the visual payload directly into the config JSONB column
+        // We set bot_type to 'visual' so the backend knows how to run it
+        const newBot = await pool.query(
+            `INSERT INTO bots (user_id, bot_name, bot_type, config, status, quote_currency) 
+             VALUES ($1, $2, $3, $4, $5, 'USDT') RETURNING *`,
+            [req.user.id, name || 'Visual Strategy', 'visual', JSON.stringify({ visual_payload: payload }), 'ready']
+        );
+
+        res.json(newBot.rows[0]);
+    } catch (err) {
+        console.error("createVisualBot error:", err.message);
+        res.status(500).send('Server Error while saving visual bot');
+    }
+};
+
 module.exports = {
     getMe,
     updateProfile,
     addExchange,
     createBot,
+    createVisualBot,
     toggleBot,
     updateBot,
     deleteBot,
