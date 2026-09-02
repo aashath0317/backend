@@ -29,6 +29,7 @@ const {
     updateProfile,
     addExchange,
     createBot,
+    createVisualBot,    // <--- NEW: Save Visual Bot (.fyd payload)
     updateBot,          // "Configure" button
     deleteBot,          // "Delete" button
     toggleBot,          // <--- NEW: Pause/Resume Bot
@@ -104,9 +105,14 @@ router.get('/exchange/callback/:exchange', authExchangeCallback);
 // --- Bot Management ---
 router.get('/bots', protectVerified, getUserBots);              // Get User's Active Bots
 router.get('/bot/:id', protectVerified, getBotDetails);         // <--- NEW: Get Single Bot Details
-router.get('/available-bots', protectVerified, getAvailableBots); // Get System/Admin Bots
-router.post('/bot', protectVerified, createBot);                // Create New Bot
-router.put('/bot/:id', protectVerified, updateBot);             // Update/Configure Bot
+router.get('/available-bots', protectVerified, getAvailableBots); // POST /api/user/bot
+router.post('/bot', protect, createBot);
+
+// POST /api/user/bot/visual
+router.post('/bot/visual', protect, createVisualBot);
+
+// PUT /api/user/bot/:id
+router.put('/bot/:id', protect, updateBot);             // Update/Configure Bot
 router.put('/bot/:id/toggle', protectVerified, toggleBot);      // <--- NEW: Toggle Route
 router.delete('/bot/:id', protectVerified, deleteBot);          // Delete Bot
 

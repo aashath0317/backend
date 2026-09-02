@@ -53,7 +53,7 @@ const protectVerified = async (req, res, next) => {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
             // Fetch user to check email verification status
-            const result = await pool.query('SELECT is_verified FROM users WHERE id = $1', [decoded.id]);
+            const result = await pool.query('SELECT is_verified, password_changed_at FROM users WHERE id = $1', [decoded.id]);
 
             if (result.rows.length === 0) {
                 return res.status(401).json({ message: 'User not found' });
@@ -61,6 +61,15 @@ const protectVerified = async (req, res, next) => {
 
             if (!result.rows[0].is_verified) {
                 return res.status(403).json({ message: 'Not authorized, email unverified', requires_device_verification: true });
+            }
+            
+            // Password expiration check
+            const passwordChangedAt = result.rows[0].password_changed_at;
+            if (passwordChangedAt && (Date.now() - new Date(passwordChangedAt).getTime()) > 90 * 24 * 60 * 60 * 1000) {
+                // Allow them to change password, but block other actions
+                if (!req.originalUrl || !req.originalUrl.includes('change-password')) {
+                    return res.status(403).json({ message: 'Password has expired. Please change your password.', password_expired: true });
+                }
             }
 
             // Fetch session to check device verification status, if sessionId is in token

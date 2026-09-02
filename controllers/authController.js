@@ -9,6 +9,16 @@ const speakeasy = require('speakeasy'); // Added speakeasy import
 const { OAuth2Client } = require('google-auth-library');
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
+// Helper for Password Complexity Validation
+const validatePasswordComplexity = (password) => {
+    if (!password || password.length < 8) return false;
+    const hasUpperCase = /[A-Z]/.test(password);
+    const hasLowerCase = /[a-z]/.test(password);
+    const hasNumbers = /\d/.test(password);
+    const hasSpecialChars = /[!@#$%^&*(),.?":{}|<>]/.test(password);
+    return hasUpperCase && hasLowerCase && hasNumbers && hasSpecialChars;
+};
+
 // Helper to generate random code (kept for future use)
 // Helper to generate distinct slug
 const generateUniqueSlug = async (baseName) => {
@@ -151,6 +161,11 @@ const register = async (req, res) => {
             return res.status(400).json({ message: 'User already exists' });
         }
 
+        // Validate Password Complexity
+        if (!validatePasswordComplexity(password)) {
+            return res.status(400).json({ message: 'Password must be at least 8 characters long and include an uppercase letter, a lowercase letter, a number, and a special character.' });
+        }
+
         // Hash password
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
@@ -185,8 +200,14 @@ const register = async (req, res) => {
 
         // Insert into DB
         const newUser = await pool.query(
-            'INSERT INTO users (email, password, slug, full_name, referred_by) VALUES ($1, $2, $3, $4, $5) RETURNING id, email, role, slug',
+            'INSERT INTO users (email, password, slug, full_name, referred_by, password_changed_at, last_login_at) VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id, email, role, slug',
             [email, hashedPassword, slug, `${first_name || ''} ${last_name || ''}`.trim(), referredBy]
+        );
+
+        // Add to password history
+        await pool.query(
+            'INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)',
+            [newUser.rows[0].id, hashedPassword]
         );
 
         // Generate Verification Code (6 Digits)
@@ -239,11 +260,60 @@ const login = async (req, res) => {
             return res.status(400).json({ message: 'Invalid Credentials' });
         }
 
-        // Check password
-        const validPassword = await bcrypt.compare(password, user.rows[0].password);
-        if (!validPassword) {
-            return res.status(400).json({ message: 'Invalid Credentials' });
+        const userData = user.rows[0];
+
+        // Check if account is active (inactive 90 days or explicitly disabled)
+        if (userData.is_active === false) {
+            return res.status(403).json({ message: 'Account disabled due to inactivity. Please contact support.' });
         }
+        
+        // Inactive 90 days check
+        if (userData.last_login_at && (Date.now() - new Date(userData.last_login_at).getTime()) > 90 * 24 * 60 * 60 * 1000) {
+             await pool.query('UPDATE users SET is_active = FALSE WHERE id = $1', [userData.id]);
+             return res.status(403).json({ message: 'Account disabled due to inactivity. Please contact support.' });
+        }
+
+        // Check if account is locked
+        if (userData.lockout_until && new Date(userData.lockout_until) > new Date()) {
+            return res.status(403).json({ message: 'Account is temporarily locked due to too many failed attempts. Please try again later.' });
+        }
+
+        // Check password
+        const validPassword = await bcrypt.compare(password, userData.password);
+        if (!validPassword) {
+            const newAttempts = (userData.failed_login_attempts || 0) + 1;
+            if (newAttempts >= 5) {
+                await pool.query(
+                    "UPDATE users SET failed_login_attempts = $1, lockout_until = NOW() + INTERVAL '15 minutes' WHERE id = $2",
+                    [newAttempts, userData.id]
+                );
+                return res.status(403).json({ message: 'Account locked due to too many failed attempts. Please try again in 15 minutes.' });
+            } else {
+                await pool.query(
+                    'UPDATE users SET failed_login_attempts = $1 WHERE id = $2',
+                    [newAttempts, userData.id]
+                );
+                return res.status(400).json({ message: 'Invalid Credentials' });
+            }
+        }
+
+        // Reset failed attempts on successful login
+        if (userData.failed_login_attempts > 0 || userData.lockout_until) {
+            await pool.query(
+                'UPDATE users SET failed_login_attempts = 0, lockout_until = NULL WHERE id = $1',
+                [userData.id]
+            );
+        }
+
+        // Update last login
+        await pool.query('UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1', [userData.id]);
+
+        // We use userData.id below instead of user.rows[0].id to keep it simple, but let's re-assign to keep rest of code working
+        user.rows[0] = userData;
+
+        // Password expiration check (90 days)
+        const isPasswordExpired = !!(userData.password_changed_at && 
+            (Date.now() - new Date(userData.password_changed_at).getTime()) > 90 * 24 * 60 * 60 * 1000);
 
         // Log session FIRST to determine if this is a remembered device
         const sessionInfo = await logSession(req, user.rows[0].id);
@@ -293,6 +363,7 @@ const login = async (req, res) => {
                 token,
                 requires_device_verification: true,
                 sessionId: sessionInfo.sessionId,
+                password_expired: isPasswordExpired,
                 user: {
                     id: user.rows[0].id,
                     email: user.rows[0].email,
@@ -306,6 +377,7 @@ const login = async (req, res) => {
         res.json({
             token,
             sessionId: sessionInfo.sessionId,
+            password_expired: isPasswordExpired,
             user: {
                 id: user.rows[0].id,
                 email: user.rows[0].email,
@@ -528,15 +600,40 @@ const resetPassword = async (req, res) => {
             return res.status(400).json({ message: 'Token is invalid or has expired' });
         }
 
-        // 2. Set new password
+        // 2. Validate and Set new password
+        if (!validatePasswordComplexity(req.body.password)) {
+            return res.status(400).json({ message: 'Password must be at least 8 characters long and include an uppercase letter, a lowercase letter, a number, and a special character.' });
+        }
+        
+        // Check password history (last 5)
+        const historyRes = await pool.query(
+            'SELECT password_hash FROM password_history WHERE user_id = $1 ORDER BY changed_at DESC LIMIT 5',
+            [user.rows[0].id]
+        );
+        for (const row of historyRes.rows) {
+            const historyMatch = await bcrypt.compare(req.body.password, row.password_hash);
+            if (historyMatch) {
+                return res.status(400).json({ message: 'You cannot reuse any of your last 5 passwords. Please choose a different password.' });
+            }
+        }
+
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(req.body.password, salt);
 
         // 3. Update DB, clear reset fields
         await pool.query(
-            'UPDATE users SET password = $1, reset_password_token = NULL, reset_password_expires = NULL WHERE id = $2',
+            'UPDATE users SET password = $1, reset_password_token = NULL, reset_password_expires = NULL, password_changed_at = CURRENT_TIMESTAMP WHERE id = $2',
             [hashedPassword, user.rows[0].id]
         );
+        
+        // Add to history and keep only 5
+        await pool.query('INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)', [user.rows[0].id, hashedPassword]);
+        await pool.query(`
+            DELETE FROM password_history 
+            WHERE id NOT IN (
+                SELECT id FROM password_history WHERE user_id = $1 ORDER BY changed_at DESC LIMIT 5
+            ) AND user_id = $1
+        `, [user.rows[0].id]);
 
         // 4. Log user in? Or just send success.
         // Just send success, let them login.
@@ -711,8 +808,14 @@ const changePassword = async (req, res) => {
 
     try {
         // 1. Get user
-        const user = await pool.query('SELECT password FROM users WHERE id = $1', [userId]);
+        const user = await pool.query('SELECT password, password_changed_at FROM users WHERE id = $1', [userId]);
         if (user.rows.length === 0) return res.status(404).json({ message: 'User not found' });
+
+        // Minimum password age check (1 day / 24 hours)
+        const passwordChangedAt = user.rows[0].password_changed_at;
+        if (passwordChangedAt && (Date.now() - new Date(passwordChangedAt).getTime()) < 24 * 60 * 60 * 1000) {
+            return res.status(400).json({ message: 'You can only change your password once every 24 hours.' });
+        }
 
         // 2. Verify old password
         // If user has no password (e.g. Google Auth), we might want to allow setting one if they specifically used a "Set Password" flow,
@@ -727,11 +830,36 @@ const changePassword = async (req, res) => {
         }
 
         // 3. Hash new password
+        if (!validatePasswordComplexity(newPassword)) {
+            return res.status(400).json({ message: 'Password must be at least 8 characters long and include an uppercase letter, a lowercase letter, a number, and a special character.' });
+        }
+
+        // Check password history (last 5)
+        const historyRes = await pool.query(
+            'SELECT password_hash FROM password_history WHERE user_id = $1 ORDER BY changed_at DESC LIMIT 5',
+            [userId]
+        );
+        for (const row of historyRes.rows) {
+            const historyMatch = await bcrypt.compare(newPassword, row.password_hash);
+            if (historyMatch) {
+                return res.status(400).json({ message: 'You cannot reuse any of your last 5 passwords. Please choose a different password.' });
+            }
+        }
+
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(newPassword, salt);
 
         // 4. Update
-        await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashedPassword, userId]);
+        await pool.query('UPDATE users SET password = $1, password_changed_at = CURRENT_TIMESTAMP WHERE id = $2', [hashedPassword, userId]);
+        
+        // Add to history and keep only 5
+        await pool.query('INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)', [userId, hashedPassword]);
+        await pool.query(`
+            DELETE FROM password_history 
+            WHERE id NOT IN (
+                SELECT id FROM password_history WHERE user_id = $1 ORDER BY changed_at DESC LIMIT 5
+            ) AND user_id = $1
+        `, [userId]);
 
         res.json({ message: 'Password changed successfully' });
 
