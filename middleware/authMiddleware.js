@@ -12,6 +12,15 @@ const protect = (req, res, next) => {
 
             // Verify token
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            
+            // Check if user exists and is active
+            const userRes = await pool.query('SELECT is_active FROM users WHERE id = $1', [decoded.id]);
+            if (userRes.rows.length === 0) {
+                return res.status(401).json({ message: 'User not found or deleted' });
+            }
+            if (userRes.rows[0].is_active === false) {
+                return res.status(403).json({ message: 'Account is suspended. Access denied.' });
+            }
 
             // Add user ID to request object
             req.user = { id: decoded.id, sessionId: decoded.sessionId };
@@ -52,11 +61,16 @@ const protectVerified = async (req, res, next) => {
             // Verify token
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-            // Fetch user to check email verification status
-            const result = await pool.query('SELECT is_verified, password_changed_at FROM users WHERE id = $1', [decoded.id]);
+            // Fetch user to check email verification status and suspension
+            const result = await pool.query('SELECT is_verified, password_changed_at, is_active FROM users WHERE id = $1', [decoded.id]);
 
             if (result.rows.length === 0) {
-                return res.status(401).json({ message: 'User not found' });
+                return res.status(401).json({ message: 'User not found or deleted' });
+            }
+            
+            // Check if account is suspended
+            if (result.rows[0].is_active === false) {
+                return res.status(403).json({ message: 'Account is suspended. Access denied.' });
             }
 
             if (!result.rows[0].is_verified) {

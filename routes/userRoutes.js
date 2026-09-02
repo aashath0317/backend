@@ -62,7 +62,8 @@ const {
     generate2FA,
     enable2FA,
     disable2FA,
-    getBotDetails
+    getBotDetails,
+    getAuditLogs
 } = require('../controllers/userController');
 
 const {
@@ -82,6 +83,9 @@ router.post('/change-password', protectVerified, changePassword);
 router.post('/profile/avatar', protectVerified, upload.single('avatar'), uploadAvatar);
 router.get('/sessions', protect, getActiveSessions); // <--- NEW
 router.delete('/sessions/:id', protect, revokeSession); // <--- NEW
+
+// --- Audit Logs ---
+router.get('/audit-logs', protectVerified, getAuditLogs);
 
 // --- Notifications ---
 router.get('/notifications', protect, getNotifications);

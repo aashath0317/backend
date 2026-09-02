@@ -2591,6 +2591,24 @@ const createVisualBot = async (req, res) => {
     }
 };
 
+// ============================================================
+// 6. AUDIT LOGS API
+// ============================================================
+
+const getAuditLogs = async (req, res) => {
+    try {
+        const { limit = 50, offset = 0 } = req.query;
+        const result = await pool.query(
+            'SELECT * FROM audit_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+            [req.user.id, limit, offset]
+        );
+        res.json(result.rows);
+    } catch (err) {
+        console.error("Get Audit Logs Error:", err.message);
+        res.status(500).json({ message: 'Server Error fetching audit logs' });
+    }
+};
+
 module.exports = {
     getMe,
     updateProfile,
@@ -2629,5 +2647,6 @@ module.exports = {
     generate2FA,
     enable2FA,
     disable2FA,
-    getBotDetails
+    getBotDetails,
+    getAuditLogs
 };
