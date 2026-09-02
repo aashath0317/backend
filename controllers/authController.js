@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const sendEmail = require('../utils/sendEmail');
+const { logAudit, getRequestMeta } = require('../utils/auditLogger');
 const { getWelcomeEmailHtml, getPasswordResetEmailHtml, getNewLoginEmailHtml } = require('../utils/emailTemplates');
 const speakeasy = require('speakeasy'); // Added speakeasy import
 
@@ -210,6 +211,10 @@ const register = async (req, res) => {
             [newUser.rows[0].id, hashedPassword]
         );
 
+        // Audit log: user registered
+        const meta = getRequestMeta(req);
+        logAudit({ userId: newUser.rows[0].id, action: 'REGISTER', entity: 'user', entityId: newUser.rows[0].id, details: { email }, ipAddress: meta.ipAddress, userAgent: meta.userAgent });
+
         // Generate Verification Code (6 Digits)
         const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
 
@@ -287,12 +292,16 @@ const login = async (req, res) => {
                     "UPDATE users SET failed_login_attempts = $1, lockout_until = NOW() + INTERVAL '15 minutes' WHERE id = $2",
                     [newAttempts, userData.id]
                 );
+                const lockMeta = getRequestMeta(req);
+                logAudit({ userId: userData.id, action: 'ACCOUNT_LOCKED', entity: 'user', entityId: userData.id, details: { reason: 'Too many failed attempts', attempts: newAttempts }, ipAddress: lockMeta.ipAddress, userAgent: lockMeta.userAgent });
                 return res.status(403).json({ message: 'Account locked due to too many failed attempts. Please try again in 15 minutes.' });
             } else {
                 await pool.query(
                     'UPDATE users SET failed_login_attempts = $1 WHERE id = $2',
                     [newAttempts, userData.id]
                 );
+                const failMeta = getRequestMeta(req);
+                logAudit({ userId: userData.id, action: 'LOGIN_FAILED', entity: 'user', entityId: userData.id, details: { attempts: newAttempts }, ipAddress: failMeta.ipAddress, userAgent: failMeta.userAgent });
                 return res.status(400).json({ message: 'Invalid Credentials' });
             }
         }
@@ -373,6 +382,10 @@ const login = async (req, res) => {
                 }
             });
         }
+
+        // Audit log: successful login
+        const loginMeta = getRequestMeta(req);
+        logAudit({ userId: user.rows[0].id, action: 'LOGIN_SUCCESS', entity: 'user', entityId: user.rows[0].id, details: { email: user.rows[0].email }, ipAddress: loginMeta.ipAddress, userAgent: loginMeta.userAgent });
 
         res.json({
             token,
@@ -860,6 +873,10 @@ const changePassword = async (req, res) => {
                 SELECT id FROM password_history WHERE user_id = $1 ORDER BY changed_at DESC LIMIT 5
             ) AND user_id = $1
         `, [userId]);
+
+        // Audit log: password changed
+        const changeMeta = getRequestMeta(req);
+        logAudit({ userId, action: 'PASSWORD_CHANGED', entity: 'user', entityId: userId, ipAddress: changeMeta.ipAddress, userAgent: changeMeta.userAgent });
 
         res.json({ message: 'Password changed successfully' });
 

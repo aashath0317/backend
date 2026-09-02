@@ -10,6 +10,7 @@ const QRCode = require('qrcode');
 const { encrypt, decrypt } = require('../utils/encryption');
 const { getPublicExchange, getAuthenticatedExchange, invalidateUserExchange } = require('../utils/exchangeCache');
 const { createUserNotification } = require('./notificationController');
+const { logAudit, getRequestMeta } = require('../utils/auditLogger');
 
 // --- GLOBAL VARIABLES ---
 const TRADING_ENGINE_URL = process.env.TRADING_ENGINE_URL || 'http://localhost:8000';
@@ -313,6 +314,10 @@ const addExchange = async (req, res) => {
                 );
 
                 res.json({ message: 'Exchange added successfully', exchange: newExchange.rows[0] });
+
+                // Audit log: exchange added
+                const addMeta = getRequestMeta(req);
+                logAudit({ userId: req.user.id, action: 'ADD_EXCHANGE', entity: 'exchange', entityId: newExchange.rows[0].exchange_id, details: { exchange_name }, ipAddress: addMeta.ipAddress, userAgent: addMeta.userAgent });
             }
 
             return proceedWithSave();
@@ -383,6 +388,11 @@ const deleteExchange = async (req, res) => {
         invalidateUserExchange(name, req.user.id);
 
         await client.query('COMMIT');
+
+        // Audit log: exchange deleted
+        const delMeta = getRequestMeta(req);
+        logAudit({ userId: req.user.id, action: 'DELETE_EXCHANGE', entity: 'exchange', entityId: exchangeId, details: { exchange_name: name, bots_deleted: botsQuery.rows.length }, ipAddress: delMeta.ipAddress, userAgent: delMeta.userAgent });
+
         res.json({ message: 'Exchange disconnected and associated bots removed.' });
     } catch (err) {
         await client.query('ROLLBACK');
@@ -541,6 +551,10 @@ const createBot = async (req, res) => {
 
             return res.json({ ...newBot.rows[0], warning: "Bot saved but engine failed to start." });
         }
+
+        // Audit log: bot created
+        const createMeta = getRequestMeta(req);
+        logAudit({ userId: req.user.id, action: 'CREATE_BOT', entity: 'bot', entityId: newBot.rows[0].bot_id, details: { bot_name, bot_type, pair, mode }, ipAddress: createMeta.ipAddress, userAgent: createMeta.userAgent });
 
         res.json(newBot.rows[0]);
     } catch (err) { console.error(err.message); res.status(500).send('Server Error'); }
@@ -851,6 +865,10 @@ const deleteBot = async (req, res) => {
             `Your bot '${result.rows[0].bot_name}' has been permanently deleted.`,
             "warning"
         );
+
+        // Audit log: bot deleted
+        const delBotMeta = getRequestMeta(req);
+        logAudit({ userId: req.user.id, action: 'DELETE_BOT', entity: 'bot', entityId: id, details: { bot_name: result.rows[0].bot_name }, ipAddress: delBotMeta.ipAddress, userAgent: delBotMeta.userAgent });
 
         res.json({ message: 'Bot removed' });
     } catch (err) { console.error(err.message); res.status(500).send('Server Error'); }
@@ -2423,6 +2441,11 @@ const enable2FA = async (req, res) => {
 
         if (verified) {
             await pool.query('UPDATE users SET is_two_factor_enabled = TRUE WHERE id = $1', [req.user.id]);
+
+            // Audit log: 2FA enabled
+            const enableMeta = getRequestMeta(req);
+            logAudit({ userId: req.user.id, action: 'ENABLE_2FA', entity: 'user', entityId: req.user.id, ipAddress: enableMeta.ipAddress, userAgent: enableMeta.userAgent });
+
             return res.json({ success: true, message: 'Two-Factor Authentication enabled successfully.' });
         } else {
             return res.status(400).json({ success: false, message: 'Invalid 2FA token.' });
@@ -2455,6 +2478,11 @@ const disable2FA = async (req, res) => {
 
         if (verified) {
             await pool.query('UPDATE users SET is_two_factor_enabled = FALSE, two_factor_secret = NULL WHERE id = $1', [req.user.id]);
+
+            // Audit log: 2FA disabled
+            const disableMeta = getRequestMeta(req);
+            logAudit({ userId: req.user.id, action: 'DISABLE_2FA', entity: 'user', entityId: req.user.id, ipAddress: disableMeta.ipAddress, userAgent: disableMeta.userAgent });
+
             return res.json({ success: true, message: 'Two-Factor Authentication disabled successfully.' });
         } else {
             return res.status(400).json({ success: false, message: 'Invalid 2FA token. Cannot disable.' });
