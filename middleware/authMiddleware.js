@@ -2,7 +2,7 @@
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 
-const protect = (req, res, next) => {
+const protect = async (req, res, next) => {
     let token;
 
     if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
