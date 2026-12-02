@@ -62,7 +62,7 @@ const protectVerified = async (req, res, next) => {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
             // Fetch user to check email verification status and suspension
-            const result = await pool.query('SELECT is_verified, password_changed_at, is_active FROM users WHERE id = $1', [decoded.id]);
+            const result = await pool.query('SELECT is_verified, password_changed_at, is_active, (password IS NOT NULL) AS has_password FROM users WHERE id = $1', [decoded.id]);
 
             if (result.rows.length === 0) {
                 return res.status(401).json({ message: 'User not found or deleted' });
@@ -77,9 +77,9 @@ const protectVerified = async (req, res, next) => {
                 return res.status(403).json({ message: 'Not authorized, email unverified', requires_device_verification: true });
             }
             
-            // Password expiration check
+            // Password expiration check (skipped for social-login users who have no password to change)
             const passwordChangedAt = result.rows[0].password_changed_at;
-            if (passwordChangedAt && (Date.now() - new Date(passwordChangedAt).getTime()) > 90 * 24 * 60 * 60 * 1000) {
+            if (result.rows[0].has_password && passwordChangedAt &&(Date.now() - new Date(passwordChangedAt).getTime()) > 90 * 24 * 60 * 60 * 1000) {
                 // Allow them to change password, but block other actions
                 if (!req.originalUrl || !req.originalUrl.includes('change-password')) {
                     return res.status(403).json({ message: 'Password has expired. Please change your password.', password_expired: true });
