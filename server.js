@@ -9,7 +9,6 @@ const { decrypt } = require('./utils/encryption');
 const { getAuthenticatedExchange, clearAllCaches } = require('./utils/exchangeCache');
 
 // Load env vars
-// Load env vars
 dotenv.config();
 
 // --- GLOBAL ERROR HANDLERS ---
@@ -56,23 +55,10 @@ console.error = function () {
 const authRoutes = require('./routes/authRoutes');
 const userRoutes = require('./routes/userRoutes');
 const adminRoutes = require('./routes/adminRoutes');
-const blogRoutes = require('./routes/blogRoutes');
-const partnerRoutes = require('./routes/partnerRoutes');
-const tradeRoutes = require('./routes/tradeRoutes'); // [NEW] Trade
-// [NEW] Mock Exchange Route
+// Mock Exchange Route
 const mockExchangeRoutes = require('./routes/mockExchangeRoutes');
 const backtestExchangeRoutes = require('./routes/backtestExchangeRoutes');
 const historicalDataRoutes = require('./routes/historicalDataRoutes');
-const waitlistRoutes = require('./routes/waitlistRoutes'); // [NEW] Waitlist
-const sendEmail = require('./utils/sendEmail');
-const {
-    getWelcomeEmailHtml,
-    getNewLoginEmailHtml,
-    getApiConnectionLostEmailHtml,
-    getTargetReachedEmailHtml,
-    getPaymentConfirmedEmailHtml,
-    getPaymentFailedEmailHtml
-} = require('./utils/emailTemplates');
 
 const app = express();
 
@@ -85,67 +71,17 @@ app.use('/uploads', express.static(path.join(__dirname, 'public/uploads')));
 app.use('/api/auth', authRoutes);
 app.use('/api/user', userRoutes);
 app.use('/api/admin', adminRoutes);
-app.use('/api/blogs', blogRoutes);
-app.use('/api/partner', partnerRoutes);
-app.use('/api/trade', tradeRoutes);
 
-// [NEW] Mount Mock Exchange (Simulated Binance API)
+// Mount Mock Exchange (Simulated Binance API)
 app.use('/mock', mockExchangeRoutes);
 app.use('/backtest', backtestExchangeRoutes);
 app.use('/api/historical', historicalDataRoutes);
-app.use('/api/waitlist', waitlistRoutes); // [NEW]
-
-// --- TEST EMAIL ROUTES (DEV ONLY) ---
-app.post('/api/test-email', async (req, res) => {
-    const { type, email } = req.body;
-    let html = '';
-    let subject = 'Fydblock Test Email';
-
-    try {
-        switch (type) {
-            case 'welcome':
-                html = getWelcomeEmailHtml('Admin');
-                subject = 'Welcome to Fydblock';
-                break;
-            case 'login':
-                html = getNewLoginEmailHtml('Admin', 'Chrome on Windows', 'New York, USA', 'Jan 09, 2026 - 05:30 PM', '192.168.1.1');
-                subject = 'New Login Detected';
-                break;
-            case 'api_lost':
-                html = getApiConnectionLostEmailHtml('Admin', 'Binance');
-                subject = 'API Connection Lost';
-                break;
-            case 'target':
-                html = getTargetReachedEmailHtml('Admin', 'BTC-Scalper-01', '4.5', 'BTC/USDT');
-                subject = 'Target Reached';
-                break;
-            case 'payment_confirmed':
-                html = getPaymentConfirmedEmailHtml('Admin', 'Pro Trader Monthly', 'Jan 09, 2026', '$290.00 USD');
-                subject = 'Payment Confirmed';
-                break;
-            case 'payment_failed':
-                html = getPaymentFailedEmailHtml('Admin');
-                subject = 'Payment Failed';
-                break;
-            default:
-                return res.status(400).send('Invalid type');
-        }
-
-        await sendEmail({ email, subject, message: html });
-        res.json({ message: `Sent ${type} email to ${email}` });
-    } catch (err) {
-        console.error(err);
-        res.status(500).json({ error: err.message });
-    }
-});
 
 // Health Check
 app.get('/', (req, res) => {
     res.send('FydBlock API is running...');
 });
 
-// --- AUTOMATIC SNAPSHOT TASK (Cron Job) ---
-// Runs every 30 minutes
 // --- AUTOMATIC SNAPSHOT TASK (Cron Job) ---
 // Runs every 30 minutes
 // --- AUTOMATIC SNAPSHOT TASK (Cron Job) ---
@@ -265,7 +201,7 @@ cron.schedule('0 0 * * *', async () => {
 });
 // --- START SERVER WITH HEALTH CHECK ---
 const PORT = process.env.PORT || 5000;
-const { WebSocketServer } = require('ws'); // [NEW]
+const { WebSocketServer } = require('ws');
 
 let server;
 
@@ -287,7 +223,7 @@ const startServer = async () => {
         console.log(`⏰ Cron jobs scheduled.`);
     });
 
-    // [NEW] WebSocket Server for Mock Exchange
+    // WebSocket Server for Mock Exchange
     const wss = new WebSocketServer({ noServer: true });
 
     wss.on('connection', (ws) => {
@@ -296,7 +232,7 @@ const startServer = async () => {
         // Initial Message
         ws.send(JSON.stringify({ type: 'welcome', message: 'Connected to Mock Exchange Stream' }));
 
-        // [NEW] Send Initial Snapshots via Router Logic
+        // Send Initial Snapshots via Router Logic
         if (mockExchangeRoutes.handleConnection) {
             mockExchangeRoutes.handleConnection(ws);
         }
@@ -313,7 +249,7 @@ const startServer = async () => {
         });
     });
 
-    // [NEW] WebSocket Server for Backtest Engine
+    // WebSocket Server for Backtest Engine
     const wssBacktest = new WebSocketServer({ noServer: true });
 
     wssBacktest.on('connection', (ws) => {

@@ -1,5 +1,0 @@
-[dotenv@17.2.3] injecting env (14) from .env -- tip: ⚙️  write to custom object with { processEnv: myObject }
-[2026-03-06T00:06:13.525Z] [DB Pool] New client connected
-Altering user_sessions table...
-user_sessions table altered successfully!
-[2026-03-06T00:06:13.541Z] [DB Pool] Client removed from pool

@@ -13,7 +13,7 @@ let exchangeState = {
         'BTC': { free: 0.0, locked: 0.0, total: 0.0 }
     },
     orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
-    trades: [], // [NEW] Track recent trades
+    trades: [], // Track recent trades
     openOrders: [],
     isBacktestMode: false,
     backtestConfig: {
@@ -86,7 +86,7 @@ const startAutoMovement = async (config = {}) => {
              [baseAss]: { free: 0, locked: 0, total: 0 }
         };
 
-        // [NEW] Grid Bot Initialization
+        // Grid Bot Initialization
         if (config.bot && config.bot.botType === 'grid') {
             const botConfig = config.bot.config;
             const isAuto = config.bot.setupMode === 'default';
@@ -377,7 +377,7 @@ router.post('/order', (req, res) => {
         return res.status(400).json({ error: "Invalid price" });
     }
     
-    // [NEW] Binance MIN_NOTIONAL check
+    // Binance MIN_NOTIONAL check
     const execPrice = isPriceProvided ? parseFloat(price) : exchangeState.price;
     const notional = parseFloat(quantity) * execPrice;
     if (notional < 5) {
@@ -390,7 +390,7 @@ router.post('/order', (req, res) => {
         symbol: symbol || "SOL/USDT",
         price: parseFloat(price || exchangeState.price).toString(),
         amount: parseFloat(quantity).toString(),
-        origQty: parseFloat(quantity).toString(), // [FIX] Required for fillOrder
+        origQty: parseFloat(quantity).toString(), // Required for fillOrder
         executedQty: "0.00000000",
         cummulativeQuoteQty: "0.00000000",
         side: side.toUpperCase(),
@@ -522,7 +522,7 @@ router.post('/api/v3/order', (req, res) => {
         return res.status(400).json({ code: -1100, msg: "Illegal characters found in parameter 'price'." });
     }
 
-    // [NEW] Binance MIN_NOTIONAL check
+    // Binance MIN_NOTIONAL check
     const notional = qty * orderPrice;
     if (notional < 5) {
         console.log(`[MockExchange] MIN_NOTIONAL failure: Order value $${notional.toFixed(4)} < $5`);
@@ -718,10 +718,10 @@ function fillOrder(order) {
     // Broadcast explicit updated balances
     broadcastUpdate('balance', exchangeState.balances);
 
-    // [FIX] Broadcast the execution report (filled order) immediately
+    // Broadcast the execution report (filled order) immediately
     broadcastUpdate('executionReport', order);
 
-    // [NEW] Record & Broadcast Trade History (for Simulation UI Sync)
+    // Record & Broadcast Trade History (for Simulation UI Sync)
     const trade = {
         orderId: order.orderId || order.id,
         symbol: order.symbol,
@@ -772,7 +772,7 @@ function matchOrders(highPrice = null, lowPrice = null) {
                 console.error(`[MockExchange] CRITICAL: Order ${order.orderId} not found in openOrders during splice!`);
             }
 
-            // [NEW] Trigger grid flip removed because we use real gridbot directly
+            // Trigger grid flip removed because we use real gridbot directly
         }
     });
 
@@ -781,7 +781,7 @@ function matchOrders(highPrice = null, lowPrice = null) {
     }
 }
 
-// [NEW] Export Connection Handler for Initial Snapshot
+// Export Connection Handler for Initial Snapshot
 router.handleConnection = (ws) => {
     // Wait for Open state
     if (ws.readyState === 1) { // OPEN

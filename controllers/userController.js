@@ -1360,7 +1360,7 @@ const getDashboard = async (req, res) => {
     }
 };
 
-// [FIXED] getPortfolio now FORCES API connection for Paper mode
+// getPortfolio now FORCES API connection for Paper mode
 const getPortfolio = async (req, res) => {
     const { mode = 'live', exchange: exchangeQuery = 'ALL', timeframe = '24h' } = req.query;
 

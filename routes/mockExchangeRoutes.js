@@ -13,15 +13,15 @@ let exchangeState = {
         'MOCK': { free: 10000.0, locked: 0.0, total: 10000.0 }
     },
     orders: [], // { id, symbol, side, type, quantity, price, status, filled... }
-    trades: [], // [NEW] Track recent trades
+    trades: [], // Track recent trades
     openOrders: [],
-    isAutoMode: false, // [NEW] Auto-Movement State
+    isAutoMode: false, // Auto-Movement State
     autoConfig: {
         mode: 'random', // 'random' or 'range'
         lower: 95.0,
         upper: 105.0,
         interval: 2000,
-        volatility: 0.002, // [NEW] 0.2% jump size
+        volatility: 0.002, // 0.2% jump size
         step: 0.1,
         direction: 1 // 1 for up, -1 for down (range mode)
     }
@@ -218,7 +218,7 @@ router.post('/order', (req, res) => {
         return res.status(400).json({ error: "Invalid price" });
     }
     
-    // [NEW] Binance MIN_NOTIONAL check
+    // Binance MIN_NOTIONAL check
     const execPrice = isPriceProvided ? parseFloat(price) : exchangeState.price;
     const notional = parseFloat(quantity) * execPrice;
     if (notional < 5) {
@@ -231,7 +231,7 @@ router.post('/order', (req, res) => {
         symbol: symbol || "SOL/USDT",
         price: parseFloat(price || exchangeState.price).toString(),
         amount: parseFloat(quantity).toString(),
-        origQty: parseFloat(quantity).toString(), // [FIX] Required for fillOrder
+        origQty: parseFloat(quantity).toString(), // Required for fillOrder
         executedQty: "0.00000000",
         cummulativeQuoteQty: "0.00000000",
         side: side.toUpperCase(),
@@ -363,7 +363,7 @@ router.post('/api/v3/order', (req, res) => {
         return res.status(400).json({ code: -1100, msg: "Illegal characters found in parameter 'price'." });
     }
 
-    // [NEW] Binance MIN_NOTIONAL check
+    // Binance MIN_NOTIONAL check
     const notional = qty * orderPrice;
     if (notional < 5) {
         console.log(`[MockExchange] MIN_NOTIONAL failure: Order value $${notional.toFixed(4)} < $5`);
@@ -553,13 +553,13 @@ function fillOrder(order) {
         console.log(`[MockExchange] Order ${oid} added to History (Fix).`);
     }
 
-    // [FIX] Broadcast the execution report (filled order) immediately
+    // Broadcast the execution report (filled order) immediately
     broadcastUpdate('executionReport', order);
 
-    // [NEW] Broadcast Balance Update (for Simulation UI)
+    // Broadcast Balance Update (for Simulation UI)
     broadcastUpdate('balance', exchangeState.balances);
 
-    // [NEW] Record & Broadcast Trade History (for Simulation UI Sync)
+    // Record & Broadcast Trade History (for Simulation UI Sync)
     const trade = {
         orderId: order.orderId || order.id,
         symbol: order.symbol,
@@ -611,7 +611,7 @@ function matchOrders() {
     }
 }
 
-// [NEW] Export Connection Handler for Initial Snapshot
+// Export Connection Handler for Initial Snapshot
 router.handleConnection = (ws) => {
     // Wait for Open state
     if (ws.readyState === 1) { // OPEN
